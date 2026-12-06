@@ -410,12 +410,9 @@ public final class RawImageSource: @unchecked Sendable {
             if clampedScale < 1.0 {
                 image = Self.scaled(image, by: clampedScale)
             }
-            let totalEV = libRawBaselineEV + options.exposure
-            if abs(totalEV) > 1e-6 {
-                image = Self.exposureAdjusted(image, ev: totalEV)
+            if options.exposure != 0 {
+                image = Self.exposureAdjusted(image, ev: options.exposure)
             }
-
-            image = Self.applyCanonStandardFilmicCurve(image)
             return image
 
         case .bitmap:
@@ -426,12 +423,9 @@ public final class RawImageSource: @unchecked Sendable {
             if clampedScale < 1.0 {
                 image = Self.scaled(image, by: clampedScale)
             }
-            let totalEV = libRawBaselineEV + options.exposure
-            if abs(totalEV) > 1e-6 {
-                image = Self.exposureAdjusted(image, ev: totalEV)
+            if options.exposure != 0 {
+                image = Self.exposureAdjusted(image, ev: options.exposure)
             }
-
-            image = Self.applyCanonStandardFilmicCurve(image)
             return image
         }
     }
