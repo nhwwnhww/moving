@@ -124,12 +124,21 @@ final class AppState: ObservableObject {
                 Self.discoverSupportedFiles(from: urls)
             }.value
 
-            let existingIDs = Set(photos.map(\.id))
+            let existingByID = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0) })
             var newlyAdded: [PhotoItem] = []
+            var reimported: [PhotoItem] = []
 
             for url in discoveredURLs {
                 let standardized = url.standardizedFileURL
-                if !existingIDs.contains(standardized) && !newlyAdded.contains(where: { $0.id == standardized }) {
+                if let existing = existingByID[standardized] {
+                    if !reimported.contains(where: { $0.id == standardized }) {
+                        existing.thumbnail = nil
+                        existing.source = nil
+                        existing.pipeline = nil
+                        existing.loadError = nil
+                        reimported.append(existing)
+                    }
+                } else if !newlyAdded.contains(where: { $0.id == standardized }) {
                     newlyAdded.append(PhotoItem(url: standardized))
                 }
             }
@@ -140,12 +149,17 @@ final class AppState: ObservableObject {
                     activePhotoID = first.id
                     selectedPhotoIDs = [first.id]
                 }
+            }
+
+            let itemsToLoad = newlyAdded + reimported
+            if !newlyAdded.isEmpty {
                 showToast("Imported \(newlyAdded.count) photo\(newlyAdded.count == 1 ? "" : "s")")
-                loadItemsInBackground(newlyAdded)
+                loadItemsInBackground(itemsToLoad)
+            } else if !reimported.isEmpty {
+                showToast("Reloaded \(reimported.count) photo\(reimported.count == 1 ? "" : "s")")
+                loadItemsInBackground(itemsToLoad)
             } else if discoveredURLs.isEmpty {
                 showToast("No supported image files found")
-            } else {
-                showToast("Selected photos already in library")
             }
 
             isImporting = false
@@ -223,7 +237,7 @@ final class AppState: ObservableObject {
         let (src, sidecar, errorMessage) = await sourceAndSidecarTask
 
         item.thumbnail = thumb
-        if let sidecar {
+        if let sidecar, item.history.count == 1 && item.settings.isDefault {
             item.applyLoadedSidecar(sidecar)
         }
         if let src {
@@ -560,6 +574,30 @@ final class AppState: ObservableObject {
         if changedCount > 0 {
             showToast("Reset settings")
         }
+    }
+
+    func rotateClockwise() {
+        rotate(quarterTurnsDelta: 1, label: "Rotate 90° CW")
+    }
+
+    func rotateCounterClockwise() {
+        rotate(quarterTurnsDelta: 3, label: "Rotate 90° CCW")
+    }
+
+    private func rotate(quarterTurnsDelta: Int, label: String) {
+        let targets = targetPhotosForBatchAction
+        guard !targets.isEmpty else { return }
+        for target in targets {
+            var updated = target.settings
+            updated.crop.quarterTurns = ((updated.crop.quarterTurns + quarterTurnsDelta) % 4 + 4) % 4
+            target.settings = updated
+            target.recordHistory(label: label, newSettings: updated)
+            scheduleSidecarSave(for: target)
+        }
+        if activeModule == .develop {
+            scheduleRender(immediatePreview: true)
+        }
+        showToast(label)
     }
 
     // MARK: - Sidecar Autosave

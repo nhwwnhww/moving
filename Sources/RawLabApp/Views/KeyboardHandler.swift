@@ -54,6 +54,18 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
             }
 
             let mods = event.modifierFlags.intersection([.command, .control, .option])
+
+            if mods == [.command],
+               let chars = event.charactersIgnoringModifiers {
+                if chars == "]" {
+                    appState.rotateClockwise()
+                    return true
+                } else if chars == "[" {
+                    appState.rotateCounterClockwise()
+                    return true
+                }
+            }
+
             guard mods.isEmpty else { return false }
 
             // Arrow keys for previous / next photo

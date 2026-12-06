@@ -305,6 +305,33 @@ struct DevelopView: View {
             .buttonStyle(.plain)
             .help("Before / After (\\)")
 
+            // Rotate 90° CCW / CW
+            Button {
+                appState.rotateCounterClockwise()
+            } label: {
+                Image(systemName: "rotate.left")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(white: 0.78))
+                    .padding(4)
+                    .background(Color(white: 0.24))
+                    .cornerRadius(4)
+            }
+            .buttonStyle(.plain)
+            .help("Rotate Left 90° (Cmd+[)")
+
+            Button {
+                appState.rotateClockwise()
+            } label: {
+                Image(systemName: "rotate.right")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(white: 0.78))
+                    .padding(4)
+                    .background(Color(white: 0.24))
+                    .cornerRadius(4)
+            }
+            .buttonStyle(.plain)
+            .help("Rotate Right 90° (Cmd+])")
+
             // Crop tool toggle
             Button {
                 appState.isCropToolActive.toggle()

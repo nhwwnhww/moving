@@ -95,6 +95,23 @@ struct RawLabApp: App {
                     appState.selectNextPhoto()
                 }
                 Divider()
+                Button("Rotate Right (90° CW)") {
+                    guard !(NSApp.currentEvent?.type == .keyDown &&
+                            (NSApp.keyWindow?.firstResponder is NSText || appState.isExportSheetPresented)) else { return }
+                    appState.rotateClockwise()
+                }
+                .keyboardShortcut("]", modifiers: [.command])
+                .disabled(appState.targetPhotosForBatchAction.isEmpty)
+
+                Button("Rotate Left (90° CCW)") {
+                    guard !(NSApp.currentEvent?.type == .keyDown &&
+                            (NSApp.keyWindow?.firstResponder is NSText || appState.isExportSheetPresented)) else { return }
+                    appState.rotateCounterClockwise()
+                }
+                .keyboardShortcut("[", modifiers: [.command])
+                .disabled(appState.targetPhotosForBatchAction.isEmpty)
+
+                Divider()
                 Button("Pick (Flag)") {
                     appState.setFlag(.pick)
                 }
