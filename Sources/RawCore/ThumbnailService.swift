@@ -34,7 +34,17 @@ public enum ThumbnailService {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true
             ]
-            return CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary)
+            guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary) else {
+                return nil
+            }
+            let jpegOwnOrientation = MetadataExtractor.extractOrientation(fromSource: source) ?? 1
+            if jpegOwnOrientation == 1,
+               let cr3Orient = CR3Container.orientation(from: url),
+               let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(cr3Orient)),
+               cgOrient != .up {
+                return CGImageOrientationHelper.oriented(thumb, orientation: cgOrient)
+            }
+            return thumb
         }
 
         return nil

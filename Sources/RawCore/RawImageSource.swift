@@ -9,6 +9,8 @@ public final class RawImageSource: @unchecked Sendable {
     public let mode: DecodeMode
     public let asShotTemperature: Double?
     public let asShotTint: Double?
+    public let orientation: CGImagePropertyOrientation
+    public let nativeDecodeFailureReason: String?
 
     private let embeddedJPEGData: Data?
 
@@ -28,15 +30,24 @@ public final class RawImageSource: @unchecked Sendable {
         let ext = url.pathExtension.lowercased()
         var extractedMeta = MetadataExtractor.extract(fromURL: url) ?? PhotoMetadata()
 
+        let urlOrientation = MetadataExtractor.extractOrientation(fromURL: url)
+        let cr3Orientation = (ext == "cr3") ? CR3Container.orientation(from: url) : nil
+        let resolvedOrientationInt = urlOrientation ?? cr3Orientation ?? 1
+        let resolvedOrientation = CGImagePropertyOrientation(rawValue: UInt32(resolvedOrientationInt)) ?? .up
+        self.orientation = resolvedOrientation
+
         if SupportedFormats.rawExtensions.contains(ext) {
-            if let rawFilter = CIRAWFilter(imageURL: url),
-               let output = rawFilter.outputImage,
+            let rawFilter = CIRAWFilter(imageURL: url)
+            let rawOutput = rawFilter?.outputImage
+            if let output = rawOutput,
                !output.extent.isEmpty,
                output.extent.width.isFinite,
-               output.extent.height.isFinite {
+               output.extent.height.isFinite,
+               let rawFilter {
                 self.mode = .nativeRAW
                 self.asShotTemperature = Double(rawFilter.neutralTemperature)
                 self.asShotTint = Double(rawFilter.neutralTint)
+                self.nativeDecodeFailureReason = nil
                 self.embeddedJPEGData = nil
                 if output.extent.width > 0 && output.extent.height > 0 {
                     extractedMeta.pixelWidth = Int(output.extent.width.rounded())
@@ -46,24 +57,54 @@ public final class RawImageSource: @unchecked Sendable {
                 return
             }
 
+            let failureStep: String
+            if rawFilter == nil {
+                failureStep = "CIRAWFilter(imageURL:) returned nil"
+            } else if rawOutput == nil {
+                failureStep = "CIRAWFilter.outputImage was nil"
+            } else {
+                failureStep = "CIRAWFilter.outputImage had invalid extent \(rawOutput!.extent)"
+            }
+
             // Fallback for RAW formats not supported by CIRAWFilter (e.g. newer CR3/CR2)
             if ext == "cr3" {
-                let jpegData = try CR3Container.extractLargestJPEG(from: url)
+                let jpegData: Data
+                do {
+                    jpegData = try CR3Container.extractLargestJPEG(from: url)
+                } catch {
+                    Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
+                    throw error
+                }
                 guard let jpegSource = CGImageSourceCreateWithData(jpegData as CFData, nil),
                       CGImageSourceGetCount(jpegSource) > 0 else {
+                    Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
                     throw RawDecodeError.decodeFailed("Embedded CR3 preview could not be decoded")
                 }
+
+                let jpegOwnOrientation = MetadataExtractor.extractOrientation(fromSource: jpegSource) ?? 1
                 if let jpegMeta = MetadataExtractor.extract(fromSource: jpegSource) {
                     var merged = extractedMeta.mergingMissing(from: jpegMeta)
                     if jpegMeta.pixelWidth > 0 && jpegMeta.pixelHeight > 0 {
-                        merged.pixelWidth = jpegMeta.pixelWidth
-                        merged.pixelHeight = jpegMeta.pixelHeight
+                        var w = jpegMeta.pixelWidth
+                        var h = jpegMeta.pixelHeight
+                        if jpegOwnOrientation == 1 && (5...8).contains(Int(resolvedOrientation.rawValue)) {
+                            swap(&w, &h)
+                        }
+                        merged.pixelWidth = w
+                        merged.pixelHeight = h
                     }
                     extractedMeta = merged
                 }
+
                 guard extractedMeta.pixelWidth > 0 && extractedMeta.pixelHeight > 0 else {
+                    Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
                     throw RawDecodeError.decodeFailed("Embedded CR3 preview has invalid dimensions")
                 }
+
+                self.nativeDecodeFailureReason = Self.logNativeDecodeFailure(
+                    step: failureStep,
+                    cameraModel: extractedMeta.cameraModel
+                )
                 self.mode = .embeddedPreview
                 self.asShotTemperature = nil
                 self.asShotTint = nil
@@ -75,10 +116,20 @@ public final class RawImageSource: @unchecked Sendable {
             if let cgSource = CGImageSourceCreateWithURL(url as CFURL, nil),
                let previewImage = Self.createThumbnail(from: cgSource, maxPixelSize: nil),
                previewImage.width > 0 && previewImage.height > 0 {
+                let sourceOwnOrientation = MetadataExtractor.extractOrientation(fromSource: cgSource) ?? 1
                 if extractedMeta.pixelWidth == 0 || extractedMeta.pixelHeight == 0 {
-                    extractedMeta.pixelWidth = previewImage.width
-                    extractedMeta.pixelHeight = previewImage.height
+                    var w = previewImage.width
+                    var h = previewImage.height
+                    if sourceOwnOrientation == 1 && (5...8).contains(Int(resolvedOrientation.rawValue)) {
+                        swap(&w, &h)
+                    }
+                    extractedMeta.pixelWidth = w
+                    extractedMeta.pixelHeight = h
                 }
+                self.nativeDecodeFailureReason = Self.logNativeDecodeFailure(
+                    step: failureStep,
+                    cameraModel: extractedMeta.cameraModel
+                )
                 self.mode = .embeddedPreview
                 self.asShotTemperature = nil
                 self.asShotTint = nil
@@ -87,6 +138,7 @@ public final class RawImageSource: @unchecked Sendable {
                 return
             }
 
+            Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
             throw RawDecodeError.decodeFailed("Camera RAW format '\(ext)' is not supported by macOS RAW engine and has no embedded preview")
         }
 
@@ -105,8 +157,18 @@ public final class RawImageSource: @unchecked Sendable {
         self.mode = .bitmap
         self.asShotTemperature = nil
         self.asShotTint = nil
+        self.nativeDecodeFailureReason = nil
         self.embeddedJPEGData = nil
         self.metadata = extractedMeta
+    }
+
+    @discardableResult
+    private static func logNativeDecodeFailure(step: String, cameraModel: String?) -> String {
+        let modelLabel = cameraModel ?? "unknown"
+        let inSupported = cameraModel.map { SupportedFormats.nativeRAWSupported(cameraModel: $0) } ?? false
+        let reason = "\(step) (cameraModel=\(modelLabel), inSupportedCameraModels=\(inSupported))"
+        NSLog("RawLab: native RAW decode failed: %@", reason)
+        return reason
     }
 
     /// Upright, scene-referred (linear working space) image. Thread-safe.
@@ -150,9 +212,24 @@ public final class RawImageSource: @unchecked Sendable {
                 guard let decoded = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) else {
                     throw RawDecodeError.decodeFailed("Failed to create CIImage from embedded preview")
                 }
-                image = decoded
-            } else if let cgImage = embeddedPreview(maxPixelSize: nil) {
-                image = CIImage(cgImage: cgImage)
+                let jpegOwnOrientation = MetadataExtractor.extractOrientation(fromData: jpegData) ?? 1
+                if jpegOwnOrientation == 1 && orientation != .up {
+                    image = decoded.oriented(orientation)
+                } else {
+                    image = decoded
+                }
+            } else if let cgSource = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let result = Self.createThumbnailInfo(from: cgSource, maxPixelSize: nil) {
+                let sourceOwnOrientation = MetadataExtractor.extractOrientation(fromSource: cgSource) ?? 1
+                let decoded = CIImage(cgImage: result.image)
+                if !result.transformApplied && sourceOwnOrientation == 1 && orientation != .up {
+                    image = decoded.oriented(orientation)
+                } else if !result.transformApplied && sourceOwnOrientation != 1,
+                          let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(sourceOwnOrientation)) {
+                    image = decoded.oriented(cgOrient)
+                } else {
+                    image = decoded
+                }
             } else {
                 throw RawDecodeError.decodeFailed("No embedded preview available")
             }
@@ -183,19 +260,41 @@ public final class RawImageSource: @unchecked Sendable {
 
     public func embeddedPreview(maxPixelSize: Int?) -> CGImage? {
         if let jpegData = embeddedJPEGData,
-           let source = CGImageSourceCreateWithData(jpegData as CFData, nil) {
-            return Self.createThumbnail(from: source, maxPixelSize: maxPixelSize)
+           let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
+           let result = Self.createThumbnailInfo(from: source, maxPixelSize: maxPixelSize) {
+            let jpegOwnOrientation = MetadataExtractor.extractOrientation(fromSource: source) ?? 1
+            if jpegOwnOrientation == 1 && orientation != .up {
+                return CGImageOrientationHelper.oriented(result.image, orientation: orientation)
+            }
+            if !result.transformApplied && jpegOwnOrientation != 1,
+               let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(jpegOwnOrientation)) {
+                return CGImageOrientationHelper.oriented(result.image, orientation: cgOrient)
+            }
+            return result.image
         }
 
         if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-           let image = Self.createThumbnail(from: source, maxPixelSize: maxPixelSize) {
-            return image
+           let result = Self.createThumbnailInfo(from: source, maxPixelSize: maxPixelSize) {
+            let sourceOwnOrientation = MetadataExtractor.extractOrientation(fromSource: source) ?? 1
+            if !result.transformApplied && sourceOwnOrientation == 1 && orientation != .up {
+                return CGImageOrientationHelper.oriented(result.image, orientation: orientation)
+            }
+            if !result.transformApplied && sourceOwnOrientation != 1,
+               let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(sourceOwnOrientation)) {
+                return CGImageOrientationHelper.oriented(result.image, orientation: cgOrient)
+            }
+            return result.image
         }
 
         if url.pathExtension.lowercased() == "cr3",
            let jpegData = try? CR3Container.extractLargestJPEG(from: url),
-           let source = CGImageSourceCreateWithData(jpegData as CFData, nil) {
-            return Self.createThumbnail(from: source, maxPixelSize: maxPixelSize)
+           let source = CGImageSourceCreateWithData(jpegData as CFData, nil),
+           let result = Self.createThumbnailInfo(from: source, maxPixelSize: maxPixelSize) {
+            let jpegOwnOrientation = MetadataExtractor.extractOrientation(fromSource: source) ?? 1
+            if jpegOwnOrientation == 1 && orientation != .up {
+                return CGImageOrientationHelper.oriented(result.image, orientation: orientation)
+            }
+            return result.image
         }
 
         return nil
@@ -204,6 +303,13 @@ public final class RawImageSource: @unchecked Sendable {
     // MARK: - Helpers
 
     private static func createThumbnail(from source: CGImageSource, maxPixelSize: Int?) -> CGImage? {
+        createThumbnailInfo(from: source, maxPixelSize: maxPixelSize)?.image
+    }
+
+    private static func createThumbnailInfo(
+        from source: CGImageSource,
+        maxPixelSize: Int?
+    ) -> (image: CGImage, transformApplied: Bool)? {
         if let maxPx = maxPixelSize, maxPx > 0 {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
@@ -212,7 +318,7 @@ public final class RawImageSource: @unchecked Sendable {
                 kCGImageSourceShouldCacheImmediately: true
             ]
             if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                return thumb
+                return (thumb, true)
             }
             let fallbackOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -220,7 +326,10 @@ public final class RawImageSource: @unchecked Sendable {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true
             ]
-            return CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary)
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary) {
+                return (thumb, true)
+            }
+            return nil
         }
 
         // Full-size upright preview
@@ -236,10 +345,13 @@ public final class RawImageSource: @unchecked Sendable {
                 kCGImageSourceShouldCacheImmediately: true
             ]
             if let upright = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                return upright
+                return (upright, true)
             }
         }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        if let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return (image, false)
+        }
+        return nil
     }
 
     private static func normalizedOrigin(_ image: CIImage) -> CIImage {
@@ -273,6 +385,80 @@ public final class RawImageSource: @unchecked Sendable {
     }
 }
 
+// MARK: - CGImage Orientation Helper
+
+enum CGImageOrientationHelper {
+    static func oriented(_ cgImage: CGImage, orientation: CGImagePropertyOrientation) -> CGImage {
+        guard orientation != .up else { return cgImage }
+
+        let w = cgImage.width
+        let h = cgImage.height
+        let swapsAxes = (5...8).contains(Int(orientation.rawValue))
+        let outW = swapsAxes ? h : w
+        let outH = swapsAxes ? w : h
+        guard outW > 0, outH > 0 else { return cgImage }
+
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let preferredSpace: CGColorSpace = {
+            if let cs = cgImage.colorSpace, cs.model == .rgb {
+                return cs
+            }
+            return sRGB
+        }()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: preferredSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: sRGB,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return cgImage
+        }
+
+        switch orientation {
+        case .up:
+            break
+        case .upMirrored:
+            ctx.translateBy(x: CGFloat(w), y: 0)
+            ctx.scaleBy(x: -1, y: 1)
+        case .down:
+            ctx.translateBy(x: CGFloat(w), y: CGFloat(h))
+            ctx.rotate(by: .pi)
+        case .downMirrored:
+            ctx.translateBy(x: 0, y: CGFloat(h))
+            ctx.scaleBy(x: 1, y: -1)
+        case .leftMirrored:
+            ctx.translateBy(x: CGFloat(h), y: CGFloat(w))
+            ctx.rotate(by: -.pi / 2)
+            ctx.scaleBy(x: 1, y: -1)
+        case .right:
+            ctx.translateBy(x: 0, y: CGFloat(w))
+            ctx.rotate(by: -.pi / 2)
+        case .rightMirrored:
+            ctx.rotate(by: .pi / 2)
+            ctx.scaleBy(x: 1, y: -1)
+        case .left:
+            ctx.translateBy(x: CGFloat(h), y: 0)
+            ctx.rotate(by: .pi / 2)
+        }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? cgImage
+    }
+}
+
 // MARK: - Metadata Extraction
 
 enum MetadataExtractor {
@@ -283,6 +469,33 @@ enum MetadataExtractor {
         fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
         return fmt
     }()
+
+    static func extractOrientation(fromURL url: URL) -> Int? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        return extractOrientation(fromSource: source)
+    }
+
+    static func extractOrientation(fromData data: Data) -> Int? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        return extractOrientation(fromSource: source)
+    }
+
+    static func extractOrientation(fromSource source: CGImageSource) -> Int? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let value = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+            ?? (tiff?[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue
+        if let value, (1...8).contains(value) {
+            return value
+        }
+        return nil
+    }
 
     static func extract(fromURL url: URL) -> PhotoMetadata? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {

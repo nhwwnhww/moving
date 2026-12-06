@@ -77,6 +77,8 @@ final class RawCoreTests: XCTestCase {
 
         let source = try RawImageSource(url: jpegURL)
         XCTAssertEqual(source.mode, .bitmap)
+        XCTAssertEqual(source.orientation, .right)
+        XCTAssertNil(source.nativeDecodeFailureReason)
         XCTAssertNil(source.asShotTemperature)
         XCTAssertNil(source.asShotTint)
 
@@ -101,6 +103,10 @@ final class RawCoreTests: XCTestCase {
         XCTAssertEqual(fullImage.extent.width, 80, accuracy: 1.0)
         XCTAssertEqual(fullImage.extent.height, 120, accuracy: 1.0)
 
+        let fullPreview = source.embeddedPreview(maxPixelSize: nil)
+        XCTAssertEqual(fullPreview?.width, 80)
+        XCTAssertEqual(fullPreview?.height, 120)
+
         options.scaleFactor = 0.5
         options.exposure = 1.0
         let scaledImage = try source.makeImage(options: options)
@@ -108,9 +114,10 @@ final class RawCoreTests: XCTestCase {
         XCTAssertEqual(scaledImage.extent.width, 40, accuracy: 1.0)
         XCTAssertEqual(scaledImage.extent.height, 60, accuracy: 1.0)
 
-        let thumb = await ThumbnailService.thumbnail(for: jpegURL, maxPixelSize: 64)
+        let thumb = await ThumbnailService.thumbnail(for: jpegURL, maxPixelSize: 60)
         XCTAssertNotNil(thumb)
-        XCTAssertEqual(max(thumb!.width, thumb!.height), 64)
+        XCTAssertEqual(thumb?.width, 40)
+        XCTAssertEqual(thumb?.height, 60)
     }
 
     func testTIFF16BitDecodeAndConcurrentMakeImage() async throws {
@@ -214,6 +221,118 @@ final class RawCoreTests: XCTestCase {
         XCTAssertEqual(max(thumb!.width, thumb!.height), 80)
     }
 
+    func testCR3CMT1PortraitOrientation6And8() async throws {
+        // Landscape 60x40 JPEG (left half red, right half blue) with NO EXIF orientation
+        let landscapeJPEG = makeSplitColorJPEGData(width: 60, height: 40)
+
+        // Case 1: CMT1 orientation 6 (90° CW -> 40x60 portrait, top half red, bottom half blue)
+        let cr3Orient6 = buildSyntheticCR3(
+            mdatPayloads: [landscapeJPEG],
+            prvwJPEG: nil,
+            useCo64: true,
+            cmt1Orientation: 6,
+            cmt1LittleEndian: true
+        )
+        let url6 = tempDir.appendingPathComponent("portrait_6.cr3")
+        try cr3Orient6.write(to: url6)
+
+        XCTAssertEqual(CR3Container.orientation(from: url6), 6)
+
+        let source6 = try RawImageSource(url: url6)
+        XCTAssertEqual(source6.mode, .embeddedPreview)
+        XCTAssertEqual(source6.orientation, .right)
+        XCTAssertNotNil(source6.nativeDecodeFailureReason)
+        XCTAssertEqual(source6.nativeSize, CGSize(width: 40, height: 60))
+        XCTAssertEqual(source6.metadata.pixelWidth, 40)
+        XCTAssertEqual(source6.metadata.pixelHeight, 60)
+
+        let ci6 = try source6.makeImage(options: RawDecodeOptions())
+        XCTAssertEqual(ci6.extent.origin, .zero)
+        XCTAssertEqual(ci6.extent.width, 40, accuracy: 0.5)
+        XCTAssertEqual(ci6.extent.height, 60, accuracy: 0.5)
+        let swCtx = CIContext(options: [.useSoftwareRenderer: true])
+        let rendered6 = try XCTUnwrap(swCtx.createCGImage(ci6, from: ci6.extent))
+        assertPixelIsReddish(rendered6, x: 20, y: 10)
+        assertPixelIsBluish(rendered6, x: 20, y: 50)
+
+        let preview6 = try XCTUnwrap(source6.embeddedPreview(maxPixelSize: nil))
+        XCTAssertEqual(preview6.width, 40)
+        XCTAssertEqual(preview6.height, 60)
+        assertPixelIsReddish(preview6, x: 20, y: 10)   // top half
+        assertPixelIsBluish(preview6, x: 20, y: 50)    // bottom half
+
+        let thumb6Opt = await ThumbnailService.thumbnail(for: url6, maxPixelSize: 60)
+        let thumb6 = try XCTUnwrap(thumb6Opt)
+        XCTAssertEqual(thumb6.width, 40)
+        XCTAssertEqual(thumb6.height, 60)
+        assertPixelIsReddish(thumb6, x: 20, y: 10)
+        assertPixelIsBluish(thumb6, x: 20, y: 50)
+
+        // Case 2: CMT1 orientation 8 (90° CCW -> 40x60 portrait, top half blue, bottom half red), big-endian TIFF
+        let cr3Orient8 = buildSyntheticCR3(
+            mdatPayloads: [landscapeJPEG],
+            prvwJPEG: nil,
+            useCo64: true,
+            cmt1Orientation: 8,
+            cmt1LittleEndian: false
+        )
+        let url8 = tempDir.appendingPathComponent("portrait_8.cr3")
+        try cr3Orient8.write(to: url8)
+
+        XCTAssertEqual(CR3Container.orientation(from: url8), 8)
+
+        let source8 = try RawImageSource(url: url8)
+        XCTAssertEqual(source8.mode, .embeddedPreview)
+        XCTAssertEqual(source8.orientation, .left)
+        XCTAssertEqual(source8.nativeSize, CGSize(width: 40, height: 60))
+
+        let ci8 = try source8.makeImage(options: RawDecodeOptions())
+        XCTAssertEqual(ci8.extent.origin, .zero)
+        XCTAssertEqual(ci8.extent.width, 40, accuracy: 0.5)
+        XCTAssertEqual(ci8.extent.height, 60, accuracy: 0.5)
+        let rendered8 = try XCTUnwrap(swCtx.createCGImage(ci8, from: ci8.extent))
+        assertPixelIsBluish(rendered8, x: 20, y: 10)
+        assertPixelIsReddish(rendered8, x: 20, y: 50)
+
+        let preview8 = try XCTUnwrap(source8.embeddedPreview(maxPixelSize: nil))
+        XCTAssertEqual(preview8.width, 40)
+        XCTAssertEqual(preview8.height, 60)
+        assertPixelIsBluish(preview8, x: 20, y: 10)   // top half
+        assertPixelIsReddish(preview8, x: 20, y: 50)   // bottom half
+
+        let thumb8Opt = await ThumbnailService.thumbnail(for: url8, maxPixelSize: 60)
+        let thumb8 = try XCTUnwrap(thumb8Opt)
+        XCTAssertEqual(thumb8.width, 40)
+        XCTAssertEqual(thumb8.height, 60)
+        assertPixelIsBluish(thumb8, x: 20, y: 10)
+        assertPixelIsReddish(thumb8, x: 20, y: 50)
+
+        // Case 3: Embedded JPEG ALREADY has EXIF orientation 6 AND CMT1 has orientation 6 -> must NOT rotate twice
+        let preOrientedJPEG = makeValidJPEGData(width: 60, height: 40, orientation: 6)
+        let cr3NoDouble = buildSyntheticCR3(
+            mdatPayloads: [preOrientedJPEG],
+            prvwJPEG: nil,
+            useCo64: true,
+            cmt1Orientation: 6,
+            cmt1LittleEndian: true
+        )
+        let urlNoDouble = tempDir.appendingPathComponent("portrait_nodouble.cr3")
+        try cr3NoDouble.write(to: urlNoDouble)
+
+        let sourceNoDouble = try RawImageSource(url: urlNoDouble)
+        XCTAssertEqual(sourceNoDouble.nativeSize, CGSize(width: 40, height: 60))
+        let ciNoDouble = try sourceNoDouble.makeImage(options: RawDecodeOptions())
+        XCTAssertEqual(ciNoDouble.extent.width, 40, accuracy: 0.5)
+        XCTAssertEqual(ciNoDouble.extent.height, 60, accuracy: 0.5)
+        let previewNoDouble = try XCTUnwrap(sourceNoDouble.embeddedPreview(maxPixelSize: nil))
+        XCTAssertEqual(previewNoDouble.width, 40)
+        XCTAssertEqual(previewNoDouble.height, 60)
+        let thumbNoDoubleOpt = await ThumbnailService.thumbnail(for: urlNoDouble, maxPixelSize: 60)
+        let thumbNoDouble = try XCTUnwrap(thumbNoDoubleOpt)
+        XCTAssertEqual(thumbNoDouble.width, 40)
+        XCTAssertEqual(thumbNoDouble.height, 60)
+    }
+
     // MARK: - Helpers
 
     private func writeTestImage(
@@ -275,16 +394,89 @@ final class RawCoreTests: XCTestCase {
         return ctx.makeImage()!
     }
 
-    private func makeValidJPEGData(width: Int, height: Int) -> Data {
+    private func makeValidJPEGData(width: Int, height: Int, orientation: Int? = nil) -> Data {
         let cgImage = makeTestCGImage(width: width, height: height, bitsPerComponent: 8)
         let data = NSMutableData()
         let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
+        if let orientation {
+            props[kCGImagePropertyOrientation] = orientation
+        }
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
         CGImageDestinationFinalize(dest)
         return data as Data
     }
 
-    private func buildSyntheticCR3(mdatPayloads: [Data], prvwJPEG: Data?, useCo64: Bool) -> Data {
+    private func makeSplitColorJPEGData(width: Int, height: Int) -> Data {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width / 2, height: height))
+        ctx.setFillColor(red: 0.0, green: 0.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: width / 2, y: 0, width: width - width / 2, height: height))
+        let cgImage = ctx.makeImage()!
+
+        let data = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+        CGImageDestinationFinalize(dest)
+        return data as Data
+    }
+
+    private func sampleRGBA(from cgImage: CGImage, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+        let w = cgImage.width
+        let h = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let idx = (y * w + x) * 4
+        return (pixels[idx], pixels[idx + 1], pixels[idx + 2])
+    }
+
+    private func assertPixelIsReddish(_ cgImage: CGImage, x: Int, y: Int, file: StaticString = #filePath, line: UInt = #line) {
+        let rgb = sampleRGBA(from: cgImage, x: x, y: y)
+        XCTAssertGreaterThan(rgb.r, 180, "Expected red at (\(x),\(y)), got \(rgb)", file: file, line: line)
+        XCTAssertLessThan(rgb.b, 80, "Expected low blue at (\(x),\(y)), got \(rgb)", file: file, line: line)
+    }
+
+    private func assertPixelIsBluish(_ cgImage: CGImage, x: Int, y: Int, file: StaticString = #filePath, line: UInt = #line) {
+        let rgb = sampleRGBA(from: cgImage, x: x, y: y)
+        XCTAssertGreaterThan(rgb.b, 180, "Expected blue at (\(x),\(y)), got \(rgb)", file: file, line: line)
+        XCTAssertLessThan(rgb.r, 80, "Expected low red at (\(x),\(y)), got \(rgb)", file: file, line: line)
+    }
+
+    private func buildSyntheticCR3(
+        mdatPayloads: [Data],
+        prvwJPEG: Data?,
+        useCo64: Bool,
+        cmt1Orientation: Int? = nil,
+        cmt1LittleEndian: Bool = true
+    ) -> Data {
+        func u16(_ v: UInt16, littleEndian: Bool) -> Data {
+            var val = littleEndian ? v.littleEndian : v.bigEndian
+            return Data(bytes: &val, count: 2)
+        }
+        func u32(_ v: UInt32, littleEndian: Bool) -> Data {
+            var val = littleEndian ? v.littleEndian : v.bigEndian
+            return Data(bytes: &val, count: 4)
+        }
         func u32be(_ v: UInt32) -> Data {
             var be = v.bigEndian
             return Data(bytes: &be, count: 4)
@@ -306,16 +498,36 @@ final class RawCoreTests: XCTestCase {
         ftypPayload.append(contentsOf: "crx isom".utf8)
         let ftyp = box("ftyp", payload: ftypPayload)
 
-        // 2. uuid + PRVW (optional)
-        var uuidBox = Data()
+        // 2. uuid (85c0b687-820f-11e0-8111-f4ce462b6a48) + PRVW / CMT1 (optional)
+        var uuidChildren = Data()
         if let prvwJPEG {
             var prvwPayload = Data(repeating: 0, count: 12)
             prvwPayload.append(u32be(UInt32(prvwJPEG.count)))
             prvwPayload.append(prvwJPEG)
-            let prvwBox = box("PRVW", payload: prvwPayload)
+            uuidChildren.append(box("PRVW", payload: prvwPayload))
+        }
+        if let cmt1Orientation {
+            var tiff = Data(cmt1LittleEndian ? [0x49, 0x49] : [0x4D, 0x4D])
+            tiff.append(u16(0x002A, littleEndian: cmt1LittleEndian))
+            tiff.append(u32(8, littleEndian: cmt1LittleEndian)) // IFD0 offset = 8
+            tiff.append(u16(1, littleEndian: cmt1LittleEndian)) // entry count = 1
+            tiff.append(u16(0x0112, littleEndian: cmt1LittleEndian)) // Orientation tag
+            tiff.append(u16(3, littleEndian: cmt1LittleEndian))      // SHORT
+            tiff.append(u32(1, littleEndian: cmt1LittleEndian))      // count = 1
+            tiff.append(u16(UInt16(cmt1Orientation), littleEndian: cmt1LittleEndian))
+            tiff.append(u16(0, littleEndian: cmt1LittleEndian))      // padding in 4-byte value field
+            tiff.append(u32(0, littleEndian: cmt1LittleEndian))      // next IFD offset = 0
+            uuidChildren.append(box("CMT1", payload: tiff))
+        }
 
-            var uuidPayload = Data(repeating: 0x85, count: 16)
-            uuidPayload.append(prvwBox)
+        var uuidBox = Data()
+        if !uuidChildren.isEmpty {
+            let canonUUID: [UInt8] = [
+                0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0,
+                0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48
+            ]
+            var uuidPayload = Data(canonUUID)
+            uuidPayload.append(uuidChildren)
             uuidBox = box("uuid", payload: uuidPayload)
         }
 

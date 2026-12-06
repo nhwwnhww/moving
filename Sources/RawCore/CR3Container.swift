@@ -75,6 +75,147 @@ public enum CR3Container {
         return largest
     }
 
+    /// Reads TIFF IFD0 tag 0x0112 (Orientation, 1...8) from the CMT1 box inside a CR3 container.
+    public static func orientation(from url: URL) -> Int? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            return nil
+        }
+        return orientation(from: data)
+    }
+
+    static func orientation(from data: Data) -> Int? {
+        guard data.count >= 12 else { return nil }
+        var offset = 0
+        while offset < data.count {
+            guard let box = readBox(in: data, at: offset, limit: data.count) else { break }
+            if box.type == "moov" {
+                if let value = findOrientationInContainer(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    return value
+                }
+            } else if box.type == "uuid" {
+                if let value = findOrientationInUUID(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    return value
+                }
+            }
+            if box.boxEnd <= offset { break }
+            offset = box.boxEnd
+        }
+        return nil
+    }
+
+    private static func findOrientationInContainer(in data: Data, start: Int, end: Int) -> Int? {
+        var offset = start
+        while offset < end {
+            guard let box = readBox(in: data, at: offset, limit: end) else { break }
+            switch box.type {
+            case "uuid":
+                if let value = findOrientationInUUID(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    return value
+                }
+            case "udta":
+                if let value = findOrientationInContainer(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    return value
+                }
+            default:
+                break
+            }
+            if box.boxEnd <= offset { break }
+            offset = box.boxEnd
+        }
+        return nil
+    }
+
+    private static func findOrientationInUUID(in data: Data, start: Int, end: Int) -> Int? {
+        let childStart = start + 16
+        guard childStart < end else { return nil }
+        var offset = childStart
+        while offset < end {
+            guard let box = readBox(in: data, at: offset, limit: end) else { break }
+            if box.type == "CMT1" {
+                if let value = parseTIFFOrientation(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    return value
+                }
+            } else if box.type == "uuid" {
+                if let value = findOrientationInUUID(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    return value
+                }
+            }
+            if box.boxEnd <= offset { break }
+            offset = box.boxEnd
+        }
+        return nil
+    }
+
+    private static func parseTIFFOrientation(in data: Data, start: Int, end: Int) -> Int? {
+        guard start + 8 <= end else { return nil }
+        let b0 = data[start]
+        let b1 = data[start + 1]
+        let littleEndian: Bool
+        if b0 == 0x49 && b1 == 0x49 {        // "II"
+            littleEndian = true
+        } else if b0 == 0x4D && b1 == 0x4D { // "MM"
+            littleEndian = false
+        } else {
+            return nil
+        }
+
+        let magic = readUInt16(data, at: start + 2, littleEndian: littleEndian)
+        guard magic == 0x002A else { return nil }
+
+        let ifdOffset = Int(readUInt32(data, at: start + 4, littleEndian: littleEndian))
+        let ifdStart = start + ifdOffset
+        guard ifdOffset >= 8, ifdStart + 2 <= end else { return nil }
+
+        let entryCount = Int(readUInt16(data, at: ifdStart, littleEndian: littleEndian))
+        let entriesStart = ifdStart + 2
+        let maxEntries = min(entryCount, (end - entriesStart) / 12)
+        guard maxEntries > 0 else { return nil }
+
+        for i in 0..<maxEntries {
+            let entry = entriesStart + i * 12
+            let tag = readUInt16(data, at: entry, littleEndian: littleEndian)
+            guard tag == 0x0112 else { continue }
+
+            let type = readUInt16(data, at: entry + 2, littleEndian: littleEndian)
+            let count = readUInt32(data, at: entry + 4, littleEndian: littleEndian)
+            guard count >= 1 else { continue }
+
+            let rawValue: Int
+            switch type {
+            case 3: // SHORT (2 bytes, left-aligned in 4-byte value field)
+                rawValue = Int(readUInt16(data, at: entry + 8, littleEndian: littleEndian))
+            case 4: // LONG (4 bytes)
+                rawValue = Int(readUInt32(data, at: entry + 8, littleEndian: littleEndian))
+            case 1: // BYTE
+                rawValue = Int(data[entry + 8])
+            default:
+                continue
+            }
+            if (1...8).contains(rawValue) {
+                return rawValue
+            }
+        }
+        return nil
+    }
+
+    private static func readUInt16(_ data: Data, at offset: Int, littleEndian: Bool) -> UInt16 {
+        if littleEndian {
+            return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        return (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    private static func readUInt32(_ data: Data, at offset: Int, littleEndian: Bool) -> UInt32 {
+        if littleEndian {
+            return UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+        return readUInt32BE(data, at: offset)
+    }
+
     // MARK: - Box Walking
 
     private static func walkMoov(in data: Data, start: Int, end: Int, candidates: inout [Data]) {
