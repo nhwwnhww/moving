@@ -29,6 +29,17 @@ struct RawLabApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(appState.exportTargets.isEmpty)
+
+                Divider()
+
+                Button("Change Data Folder…") {
+                    appState.chooseWorkspaceDirectoryViaPanel()
+                }
+
+                Button("Reveal Data Folder in Finder") {
+                    appState.revealWorkspaceDirectoryInFinder()
+                }
+                .disabled(appState.workspaceDirectory == nil)
             }
 
             CommandGroup(replacing: .undoRedo) {
@@ -97,7 +108,9 @@ struct RawLabApp: App {
                 Divider()
                 Button("Rotate Right (90° CW)") {
                     guard !(NSApp.currentEvent?.type == .keyDown &&
-                            (NSApp.keyWindow?.firstResponder is NSText || appState.isExportSheetPresented)) else { return }
+                            (NSApp.keyWindow?.firstResponder is NSText ||
+                             appState.isExportSheetPresented ||
+                             appState.isWorkspaceSetupPresented)) else { return }
                     appState.rotateClockwise()
                 }
                 .keyboardShortcut("]", modifiers: [.command])
@@ -105,7 +118,9 @@ struct RawLabApp: App {
 
                 Button("Rotate Left (90° CCW)") {
                     guard !(NSApp.currentEvent?.type == .keyDown &&
-                            (NSApp.keyWindow?.firstResponder is NSText || appState.isExportSheetPresented)) else { return }
+                            (NSApp.keyWindow?.firstResponder is NSText ||
+                             appState.isExportSheetPresented ||
+                             appState.isWorkspaceSetupPresented)) else { return }
                     appState.rotateCounterClockwise()
                 }
                 .keyboardShortcut("[", modifiers: [.command])
@@ -132,7 +147,8 @@ struct RawLabApp: App {
                     guard !(NSApp.currentEvent?.type == .keyDown &&
                             (NSApp.keyWindow?.firstResponder is NSText ||
                              appState.isExportSheetPresented ||
-                             appState.isDeleteConfirmationPresented)) else { return }
+                             appState.isDeleteConfirmationPresented ||
+                             appState.isWorkspaceSetupPresented)) else { return }
                     appState.requestDeleteSelectedPhotos()
                 }
                 .keyboardShortcut(.delete, modifiers: [.command])

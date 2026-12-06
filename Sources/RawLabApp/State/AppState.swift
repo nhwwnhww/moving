@@ -45,11 +45,17 @@ final class AppState: ObservableObject {
 
     @Published var copiedSettings: EditSettings?
     @Published var isExportSheetPresented: Bool = false
+    @Published var workspaceDirectory: URL?
+    @Published var isWorkspaceSetupPresented: Bool = false
     @Published var pendingDeletePhotos: [PhotoItem] = []
     @Published var pendingDeleteTitle: String = ""
     @Published var isDeleteConfirmationPresented: Bool = false
     @Published var isImporting: Bool = false
     @Published var statusMessage: String?
+
+    private static let workspaceDefaultsKey = "RawLab.workspaceDirectoryPath"
+    private var pendingImportURLs: [URL]?
+    private var pendingOpenImportPanel: Bool = false
 
     // Develop render outputs
     @Published var renderedImage: CGImage?
@@ -90,6 +96,26 @@ final class AppState: ObservableObject {
     private var sidecarSaveTasks: [URL: Task<Void, Never>] = [:]
     private var statusClearTask: Task<Void, Never>?
     private var loadingQueueTask: Task<Void, Never>?
+
+    init() {
+        if let savedPath = UserDefaults.standard.string(forKey: Self.workspaceDefaultsKey) {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: savedPath, isDirectory: &isDir), isDir.boolValue {
+                let url = URL(fileURLWithPath: savedPath, isDirectory: true)
+                self.workspaceDirectory = url
+                SidecarStore.storageDirectory = url
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.workspaceDefaultsKey)
+                SidecarStore.storageDirectory = nil
+            }
+        }
+    }
+
+    var hasValidWorkspaceDirectory: Bool {
+        guard let dir = workspaceDirectory else { return false }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
+    }
 
     var activePhoto: PhotoItem? {
         guard let id = activePhotoID else { return nil }
@@ -141,9 +167,78 @@ final class AppState: ObservableObject {
         return [photo]
     }
 
+    // MARK: - Workspace Data Folder
+
+    func setWorkspaceDirectory(_ url: URL) throws {
+        let standardized = url.standardizedFileURL
+        try SidecarStore.prepareStorageDirectory(standardized)
+        SidecarStore.storageDirectory = standardized
+        workspaceDirectory = standardized
+        UserDefaults.standard.set(standardized.path, forKey: Self.workspaceDefaultsKey)
+        showToast("Data folder: \(standardized.lastPathComponent)")
+    }
+
+    func completeWorkspaceSetup(with url: URL) throws {
+        try setWorkspaceDirectory(url)
+        isWorkspaceSetupPresented = false
+        let urlsToImport = pendingImportURLs
+        let shouldOpenPanel = pendingOpenImportPanel
+        pendingImportURLs = nil
+        pendingOpenImportPanel = false
+
+        if let urlsToImport, !urlsToImport.isEmpty {
+            importURLs(urlsToImport)
+        } else if shouldOpenPanel {
+            importViaPanel()
+        }
+    }
+
+    func cancelWorkspaceSetup() {
+        pendingImportURLs = nil
+        pendingOpenImportPanel = false
+        isWorkspaceSetupPresented = false
+    }
+
+    func presentWorkspaceFolderOpenPanel() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Select or Create RawLab Data Folder"
+        panel.prompt = "Use Folder"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if let current = workspaceDirectory {
+            panel.directoryURL = current.deletingLastPathComponent()
+        }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    func chooseWorkspaceDirectoryViaPanel() {
+        guard let url = presentWorkspaceFolderOpenPanel() else { return }
+        do {
+            try setWorkspaceDirectory(url)
+        } catch {
+            showToast("Failed to set data folder: \(error.localizedDescription)")
+        }
+    }
+
+    func revealWorkspaceDirectoryInFinder() {
+        guard let dir = workspaceDirectory else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([dir])
+    }
+
     // MARK: - Import
 
     func importViaPanel() {
+        if !hasValidWorkspaceDirectory {
+            workspaceDirectory = nil
+            SidecarStore.storageDirectory = nil
+            pendingImportURLs = nil
+            pendingOpenImportPanel = true
+            isWorkspaceSetupPresented = true
+            return
+        }
+
         let panel = NSOpenPanel()
         panel.title = "Import Photos or Folder"
         panel.prompt = "Import"
@@ -159,6 +254,14 @@ final class AppState: ObservableObject {
 
     func importURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        if !hasValidWorkspaceDirectory {
+            workspaceDirectory = nil
+            SidecarStore.storageDirectory = nil
+            pendingOpenImportPanel = false
+            pendingImportURLs = urls
+            isWorkspaceSetupPresented = true
+            return
+        }
         isImporting = true
 
         Task {
@@ -809,6 +912,7 @@ final class AppState: ObservableObject {
     // MARK: - Sidecar Autosave
 
     private func scheduleSidecarSave(for item: PhotoItem) {
+        guard hasValidWorkspaceDirectory, SidecarStore.storageDirectory != nil else { return }
         let url = item.url
         sidecarSaveTasks[url]?.cancel()
         sidecarSaveTasks[url] = Task { [weak self, weak item] in

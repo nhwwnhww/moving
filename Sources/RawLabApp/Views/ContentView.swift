@@ -43,6 +43,9 @@ struct ContentView: View {
         .sheet(isPresented: $appState.isExportSheetPresented) {
             ExportSheetView(appState: appState)
         }
+        .sheet(isPresented: $appState.isWorkspaceSetupPresented) {
+            WorkspaceSetupSheet(appState: appState)
+        }
         .alert(
             appState.pendingDeleteTitle,
             isPresented: $appState.isDeleteConfirmationPresented

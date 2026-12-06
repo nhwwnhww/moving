@@ -66,8 +66,36 @@ struct TopBarView: View {
 
             Spacer()
 
-            // Right: Import & Export
+            // Right: Data Folder, Import & Export
             HStack(spacing: 8) {
+                if let workspaceDir = appState.workspaceDirectory {
+                    Menu {
+                        Button("Reveal in Finder") {
+                            appState.revealWorkspaceDirectoryInFinder()
+                        }
+                        Button("Change Data Folder…") {
+                            appState.chooseWorkspaceDirectoryViaPanel()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 10))
+                            Text(workspaceDir.lastPathComponent)
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .foregroundColor(Color(white: 0.72))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(white: 0.20))
+                        .cornerRadius(5)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("RawLab Data Folder: \(workspaceDir.path)")
+                }
+
                 Button {
                     appState.importViaPanel()
                 } label: {

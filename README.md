@@ -44,7 +44,11 @@ RAWLAB_SAMPLE_CR3=/path/to/sample.CR3 swift test --disable-sandbox --filter Inte
 - `Sources/RawCore` — RAW decoding via `CIRAWFilter`, ISO-BMFF `.CR3` container preview extractor, EXIF/TIFF metadata parsing, and thumbnail generation.
 - `Sources/EditEngine` — Non-destructive CoreImage / Metal edit pipeline (`EditSettings`, `EditPipeline`), RGB/luminance histogram calculator, JSON sidecar persistence (`.rawlab.json`), built-in presets, and full-quality multi-format exporter.
 - `Sources/DevelopPanels` — Dark Lightroom-inspired right-hand Develop controls (Histogram, Basic, Tone Curve, Color/HSL, Detail, Optics & Effects, Crop & Rotate, and Presets).
-- `Sources/RawLabApp` — Main macOS application shell with Library grid, Develop canvas & crop overlay, filmstrip, per-photo undo/redo, copy/paste settings, sidecar auto-save, and batch Export sheet.
+- `Sources/RawLabApp` — Main macOS application shell with Library grid, Develop canvas & crop overlay, filmstrip, per-photo undo/redo, copy/paste settings, dedicated Data Folder prompt on first import (`Sidecars/` + `Cache/`), sidecar auto-save, and batch Export sheet.
+
+## Data Folder & Non-Destructive Sidecars
+
+On first import (or drag-and-drop), RawLab prompts you to create or select a dedicated **RawLab Data Folder** (default `~/Pictures/RawLab Data`). RawLab stores all `.rawlab.json` edit sidecars inside `<Data Folder>/Sidecars/` and temporary caches inside `<Data Folder>/Cache/`, leaving your imported photo folders untouched. You can switch or reveal this folder anytime via **File → Change Data Folder…**, **File → Reveal Data Folder in Finder**, or the folder pill in the top bar.
 
 ## Keyboard Shortcuts
 

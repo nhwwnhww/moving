@@ -48,7 +48,11 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
 
         private func handleKeyDown(_ event: NSEvent) -> Bool {
             // Do not intercept while a modal sheet/dialog is open or while typing in any text field.
-            if appState.isExportSheetPresented || appState.isDeleteConfirmationPresented { return false }
+            if appState.isExportSheetPresented ||
+                appState.isDeleteConfirmationPresented ||
+                appState.isWorkspaceSetupPresented {
+                return false
+            }
             if let responder = NSApp.keyWindow?.firstResponder, responder is NSText {
                 return false
             }
