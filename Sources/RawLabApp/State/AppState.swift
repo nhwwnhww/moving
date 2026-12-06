@@ -1,0 +1,739 @@
+import AppKit
+import CoreImage
+import EditEngine
+import Foundation
+import RawCore
+import UniformTypeIdentifiers
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var photos: [PhotoItem] = []
+    @Published var activePhotoID: URL?
+    @Published var selectedPhotoIDs: Set<URL> = []
+
+    @Published var activeModule: AppModule = .library
+    @Published var thumbnailSize: Double = 180
+    @Published var flagFilter: FlagFilter = .all
+    @Published var minimumRating: Int = 0
+
+    @Published var isCropToolActive: Bool = false {
+        didSet {
+            if oldValue != isCropToolActive {
+                scheduleRender(immediatePreview: true)
+            }
+        }
+    }
+    @Published var isZoomedTo100: Bool = false
+    @Published var showBeforeAfter: Bool = false {
+        didSet {
+            if oldValue != showBeforeAfter {
+                scheduleRender(immediatePreview: true)
+            }
+        }
+    }
+
+    @Published var copiedSettings: EditSettings?
+    @Published var isExportSheetPresented: Bool = false
+    @Published var isImporting: Bool = false
+    @Published var statusMessage: String?
+
+    // Develop render outputs
+    @Published var renderedImage: CGImage?
+    @Published var renderedImageSize: CGSize = .zero
+    @Published var isRendering: Bool = false
+    @Published var histogram: Histogram?
+
+    // Canvas geometry updated from DevelopCanvasView
+    var canvasPixelSize: CGSize = CGSize(width: 1200, height: 800) {
+        didSet {
+            if abs(oldValue.width - canvasPixelSize.width) > 40 ||
+                abs(oldValue.height - canvasPixelSize.height) > 40 {
+                if activeModule == .develop {
+                    scheduleRender(immediatePreview: false)
+                }
+            }
+        }
+    }
+
+    private var dragBaselineSettings: EditSettings?
+    private var isDraggingSlider: Bool = false
+    private var previewRenderTask: Task<Void, Never>?
+    private var fullRenderTask: Task<Void, Never>?
+    private var renderGeneration: UInt64 = 0
+    private var lastHistogramTime: CFAbsoluteTime = 0
+    private var sidecarSaveTasks: [URL: Task<Void, Never>] = [:]
+    private var statusClearTask: Task<Void, Never>?
+    private var loadingQueueTask: Task<Void, Never>?
+
+    var activePhoto: PhotoItem? {
+        guard let id = activePhotoID else { return nil }
+        return photos.first(where: { $0.id == id })
+    }
+
+    var filteredPhotos: [PhotoItem] {
+        photos.filter { photo in
+            if photo.rating < minimumRating { return false }
+            switch flagFilter {
+            case .all: return true
+            case .picked: return photo.flag == .pick
+            case .unflagged: return photo.flag == .none
+            case .rejected: return photo.flag == .reject
+            }
+        }
+    }
+
+    var targetPhotosForBatchAction: [PhotoItem] {
+        if activeModule == .library && !selectedPhotoIDs.isEmpty {
+            return photos.filter { selectedPhotoIDs.contains($0.id) }
+        }
+        if let active = activePhoto {
+            return [active]
+        }
+        return []
+    }
+
+    var exportTargets: [PhotoItem] {
+        let selected = photos.filter { selectedPhotoIDs.contains($0.id) }
+        if !selected.isEmpty { return selected }
+        if let active = activePhoto { return [active] }
+        return []
+    }
+
+    // MARK: - Import
+
+    func importViaPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Photos or Folder"
+        panel.prompt = "Import"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.canCreateDirectories = false
+
+        if panel.runModal() == .OK {
+            importURLs(panel.urls)
+        }
+    }
+
+    func importURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        isImporting = true
+
+        Task {
+            let discoveredURLs = await Task.detached(priority: .userInitiated) {
+                Self.discoverSupportedFiles(from: urls)
+            }.value
+
+            let existingIDs = Set(photos.map(\.id))
+            var newlyAdded: [PhotoItem] = []
+
+            for url in discoveredURLs {
+                let standardized = url.standardizedFileURL
+                if !existingIDs.contains(standardized) && !newlyAdded.contains(where: { $0.id == standardized }) {
+                    newlyAdded.append(PhotoItem(url: standardized))
+                }
+            }
+
+            if !newlyAdded.isEmpty {
+                photos.append(contentsOf: newlyAdded)
+                if activePhotoID == nil, let first = newlyAdded.first {
+                    activePhotoID = first.id
+                    selectedPhotoIDs = [first.id]
+                }
+                showToast("Imported \(newlyAdded.count) photo\(newlyAdded.count == 1 ? "" : "s")")
+                loadItemsInBackground(newlyAdded)
+            } else if discoveredURLs.isEmpty {
+                showToast("No supported image files found")
+            } else {
+                showToast("Selected photos already in library")
+            }
+
+            isImporting = false
+        }
+    }
+
+    private nonisolated static func discoverSupportedFiles(from inputURLs: [URL]) -> [URL] {
+        let fm = FileManager.default
+        var results: [URL] = []
+
+        for url in inputURLs {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if let enumerator = fm.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isHiddenKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                ) {
+                    for case let fileURL as URL in enumerator {
+                        if SupportedFormats.isSupported(fileURL) {
+                            results.append(fileURL)
+                        }
+                    }
+                }
+            } else if SupportedFormats.isSupported(url) {
+                results.append(url)
+            }
+        }
+
+        return results.sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+    }
+
+    private func loadItemsInBackground(_ items: [PhotoItem]) {
+        Task {
+            await withTaskGroup(of: Void.self) { group in
+                var iterator = items.makeIterator()
+                let maxConcurrent = 4
+
+                for _ in 0..<maxConcurrent {
+                    guard let next = iterator.next() else { break }
+                    group.addTask { [weak self] in
+                        await self?.loadSingleItemMetadataAndThumbnail(next)
+                    }
+                }
+
+                while await group.next() != nil {
+                    if let next = iterator.next() {
+                        group.addTask { [weak self] in
+                            await self?.loadSingleItemMetadataAndThumbnail(next)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadSingleItemMetadataAndThumbnail(_ item: PhotoItem) async {
+        let url = item.url
+
+        async let thumbTask = ThumbnailService.thumbnail(for: url, maxPixelSize: 480)
+        async let sourceAndSidecarTask: (RawImageSource?, SidecarDocument?, String?) = Task.detached(priority: .utility) {
+            let sidecar = SidecarStore.load(for: url)
+            do {
+                let src = try RawImageSource(url: url)
+                return (src, sidecar, nil)
+            } catch {
+                return (nil, sidecar, error.localizedDescription)
+            }
+        }.value
+
+        let thumb = await thumbTask
+        let (src, sidecar, errorMessage) = await sourceAndSidecarTask
+
+        item.thumbnail = thumb
+        if let sidecar {
+            item.applyLoadedSidecar(sidecar)
+        }
+        if let src {
+            item.source = src
+            item.metadata = src.metadata
+            item.pipeline = EditPipeline(source: src)
+            item.loadError = nil
+        } else if let errorMessage {
+            item.loadError = errorMessage
+        }
+
+        if item.id == activePhotoID && activeModule == .develop {
+            scheduleRender(immediatePreview: true)
+        }
+    }
+
+    func ensureSourceLoaded(for item: PhotoItem) async -> EditPipeline? {
+        if let pipeline = item.pipeline {
+            return pipeline
+        }
+        let url = item.url
+        let result: (RawImageSource?, SidecarDocument?, String?) = await Task.detached(priority: .userInitiated) {
+            let sidecar = SidecarStore.load(for: url)
+            do {
+                let src = try RawImageSource(url: url)
+                return (src, sidecar, nil)
+            } catch {
+                return (nil, sidecar, error.localizedDescription)
+            }
+        }.value
+
+        if let sidecar = result.1, item.history.count == 1 && item.settings.isDefault {
+            item.applyLoadedSidecar(sidecar)
+        }
+        if let src = result.0 {
+            item.source = src
+            item.metadata = src.metadata
+            let pipeline = EditPipeline(source: src)
+            item.pipeline = pipeline
+            item.loadError = nil
+            return pipeline
+        } else {
+            item.loadError = result.2 ?? "Unable to decode photo"
+            return nil
+        }
+    }
+
+    // MARK: - Selection & Navigation
+
+    func selectPhoto(_ item: PhotoItem, commandDown: Bool = false, shiftDown: Bool = false) {
+        let list = filteredPhotos
+        if shiftDown, let anchorID = activePhotoID,
+           let anchorIndex = list.firstIndex(where: { $0.id == anchorID }),
+           let targetIndex = list.firstIndex(where: { $0.id == item.id }) {
+            let range = min(anchorIndex, targetIndex)...max(anchorIndex, targetIndex)
+            let rangeIDs = list[range].map(\.id)
+            selectedPhotoIDs.formUnion(rangeIDs)
+            activePhotoID = item.id
+        } else if commandDown {
+            if selectedPhotoIDs.contains(item.id) {
+                selectedPhotoIDs.remove(item.id)
+                if activePhotoID == item.id {
+                    activePhotoID = selectedPhotoIDs.first ?? item.id
+                }
+            } else {
+                selectedPhotoIDs.insert(item.id)
+                activePhotoID = item.id
+            }
+        } else {
+            selectedPhotoIDs = [item.id]
+            activePhotoID = item.id
+        }
+
+        onActivePhotoChanged()
+    }
+
+    func openInDevelop(_ item: PhotoItem) {
+        if !selectedPhotoIDs.contains(item.id) {
+            selectedPhotoIDs = [item.id]
+        }
+        activePhotoID = item.id
+        setModule(.develop)
+    }
+
+    func setModule(_ module: AppModule) {
+        guard activeModule != module else { return }
+        activeModule = module
+        if module == .develop {
+            isZoomedTo100 = false
+            showBeforeAfter = false
+            if activePhotoID == nil, let first = filteredPhotos.first ?? photos.first {
+                activePhotoID = first.id
+                selectedPhotoIDs = [first.id]
+            }
+            scheduleRender(immediatePreview: true)
+        } else {
+            isCropToolActive = false
+            cancelRenders()
+        }
+    }
+
+    func selectNextPhoto() {
+        let list = filteredPhotos.isEmpty ? photos : filteredPhotos
+        guard !list.isEmpty else { return }
+        guard let currentID = activePhotoID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            if let first = list.first {
+                selectPhoto(first)
+            }
+            return
+        }
+        let nextIdx = min(idx + 1, list.count - 1)
+        if nextIdx != idx {
+            selectPhoto(list[nextIdx])
+        }
+    }
+
+    func selectPreviousPhoto() {
+        let list = filteredPhotos.isEmpty ? photos : filteredPhotos
+        guard !list.isEmpty else { return }
+        guard let currentID = activePhotoID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            if let first = list.first {
+                selectPhoto(first)
+            }
+            return
+        }
+        let prevIdx = max(idx - 1, 0)
+        if prevIdx != idx {
+            selectPhoto(list[prevIdx])
+        }
+    }
+
+    private func onActivePhotoChanged() {
+        dragBaselineSettings = nil
+        isDraggingSlider = false
+        isZoomedTo100 = false
+        showBeforeAfter = false
+        if activeModule == .develop {
+            renderedImage = nil
+            histogram = nil
+            scheduleRender(immediatePreview: true)
+        }
+    }
+
+    // MARK: - Rating & Flag
+
+    func setRating(_ rating: Int, for item: PhotoItem? = nil) {
+        let clamped = max(0, min(5, rating))
+        let targets = item.map { [$0] } ?? targetPhotosForBatchAction
+        guard !targets.isEmpty else { return }
+        for target in targets {
+            target.rating = clamped
+            scheduleSidecarSave(for: target)
+        }
+    }
+
+    func setFlag(_ flag: PickFlag, for item: PhotoItem? = nil) {
+        let targets = item.map { [$0] } ?? targetPhotosForBatchAction
+        guard !targets.isEmpty else { return }
+        for target in targets {
+            target.flag = flag
+            scheduleSidecarSave(for: target)
+        }
+    }
+
+    // MARK: - Editing, Undo/Redo, Presets, Copy/Paste
+
+    func updateActiveSettings(_ newSettings: EditSettings) {
+        guard let photo = activePhoto else { return }
+        var adjusted = newSettings
+        if adjusted.crop.aspectRatio != photo.settings.crop.aspectRatio,
+           adjusted.crop.aspectRatio != .free,
+           adjusted.crop != .none {
+            adjusted.crop.rect = Self.snapCropRect(
+                adjusted.crop.rect,
+                to: adjusted.crop.aspectRatio,
+                sourceSize: photo.source?.nativeSize ?? renderedImageSize,
+                quarterTurns: adjusted.crop.quarterTurns
+            )
+        }
+        guard photo.settings != adjusted else { return }
+        photo.settings = adjusted
+        if activeModule == .develop {
+            scheduleRender(immediatePreview: false)
+        }
+        scheduleSidecarSave(for: photo)
+    }
+
+    private static func snapCropRect(
+        _ rect: CGRect,
+        to aspectRatio: AspectRatio,
+        sourceSize: CGSize,
+        quarterTurns: Int
+    ) -> CGRect {
+        let orientedSize: CGSize = (quarterTurns % 2 == 1)
+            ? CGSize(width: sourceSize.height, height: sourceSize.width)
+            : sourceSize
+        guard orientedSize.width > 0, orientedSize.height > 0 else { return rect }
+
+        let targetVisual: CGFloat = switch aspectRatio {
+        case .free:
+            orientedSize.width / orientedSize.height
+        case .original:
+            orientedSize.width / orientedSize.height
+        case .square:
+            1.0
+        case .r4x5:
+            orientedSize.width >= orientedSize.height ? 5.0 / 4.0 : 4.0 / 5.0
+        case .r3x2:
+            orientedSize.width >= orientedSize.height ? 3.0 / 2.0 : 2.0 / 3.0
+        case .r16x9:
+            orientedSize.width >= orientedSize.height ? 16.0 / 9.0 : 9.0 / 16.0
+        }
+
+        let normRatio = targetVisual / (orientedSize.width / orientedSize.height)
+        let currentW = max(0.05, rect.width)
+        let currentH = max(0.05, rect.height)
+
+        var newW = currentW
+        var newH = newW / normRatio
+        if newH > currentH {
+            newH = currentH
+            newW = newH * normRatio
+        }
+        newW = min(1.0, max(0.05, newW))
+        newH = min(1.0, max(0.05, newH))
+
+        let cx = rect.midX
+        let cy = rect.midY
+        let x = max(0, min(1 - newW, cx - newW / 2))
+        let y = max(0, min(1 - newH, cy - newH / 2))
+        return CGRect(x: x, y: y, width: newW, height: newH)
+    }
+
+    func onEditingChanged(_ editing: Bool) {
+        guard let photo = activePhoto else { return }
+        if editing {
+            isDraggingSlider = true
+            if dragBaselineSettings == nil {
+                dragBaselineSettings = photo.settings
+            }
+        } else {
+            isDraggingSlider = false
+            let baseline = dragBaselineSettings ?? photo.history[photo.historyIndex].settings
+            dragBaselineSettings = nil
+            if photo.settings != baseline {
+                let label = EditSettings.describeChange(from: baseline, to: photo.settings)
+                photo.recordHistory(label: label, newSettings: photo.settings)
+                scheduleSidecarSave(for: photo)
+            }
+            scheduleFullQualityRefine()
+        }
+    }
+
+    func undo() {
+        guard let photo = activePhoto else { return }
+        if photo.undo() {
+            scheduleRender(immediatePreview: true)
+            scheduleSidecarSave(for: photo)
+            showToast("Undo: \(photo.history[photo.historyIndex].label)")
+        }
+    }
+
+    func redo() {
+        guard let photo = activePhoto else { return }
+        if photo.redo() {
+            scheduleRender(immediatePreview: true)
+            scheduleSidecarSave(for: photo)
+            showToast("Redo: \(photo.history[photo.historyIndex].label)")
+        }
+    }
+
+    func jumpToHistory(index: Int) {
+        guard let photo = activePhoto else { return }
+        if photo.jumpToHistory(index: index) {
+            scheduleRender(immediatePreview: true)
+            scheduleSidecarSave(for: photo)
+        }
+    }
+
+    func applyPreset(_ preset: Preset) {
+        guard let photo = activePhoto else { return }
+        let updated = PresetLibrary.apply(preset, to: photo.settings)
+        guard updated != photo.settings else { return }
+        photo.settings = updated
+        photo.recordHistory(label: "Preset: \(preset.name)", newSettings: updated)
+        scheduleRender(immediatePreview: true)
+        scheduleSidecarSave(for: photo)
+        showToast("Applied preset: \(preset.name)")
+    }
+
+    func copySettings() {
+        guard let photo = activePhoto else { return }
+        copiedSettings = photo.settings
+        showToast("Copied edit settings")
+    }
+
+    func pasteSettings() {
+        guard let copied = copiedSettings else {
+            showToast("No copied settings")
+            return
+        }
+        let targets = targetPhotosForBatchAction
+        guard !targets.isEmpty else { return }
+        for target in targets {
+            if target.settings != copied {
+                target.settings = copied
+                target.recordHistory(label: "Paste Settings", newSettings: copied)
+                scheduleSidecarSave(for: target)
+            }
+        }
+        if activeModule == .develop {
+            scheduleRender(immediatePreview: true)
+        }
+        showToast("Pasted settings to \(targets.count) photo\(targets.count == 1 ? "" : "s")")
+    }
+
+    func resetAllSettings() {
+        let targets = targetPhotosForBatchAction
+        guard !targets.isEmpty else { return }
+        var changedCount = 0
+        for target in targets {
+            if !target.settings.isDefault {
+                target.settings = .default
+                target.recordHistory(label: "Reset All", newSettings: .default)
+                scheduleSidecarSave(for: target)
+                changedCount += 1
+            }
+        }
+        if activeModule == .develop {
+            scheduleRender(immediatePreview: true)
+        }
+        if changedCount > 0 {
+            showToast("Reset settings")
+        }
+    }
+
+    // MARK: - Sidecar Autosave
+
+    private func scheduleSidecarSave(for item: PhotoItem) {
+        let url = item.url
+        sidecarSaveTasks[url]?.cancel()
+        sidecarSaveTasks[url] = Task { [weak self, weak item] in
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+            } catch {
+                return
+            }
+            guard let item, !Task.isCancelled else { return }
+            let doc = item.sidecarDocument
+            await Task.detached(priority: .utility) {
+                try? SidecarStore.save(doc, for: url)
+            }.value
+            self?.sidecarSaveTasks.removeValue(forKey: url)
+        }
+    }
+
+    // MARK: - Async Rendering Pipeline
+
+    func cancelRenders() {
+        previewRenderTask?.cancel()
+        fullRenderTask?.cancel()
+        previewRenderTask = nil
+        fullRenderTask = nil
+        isRendering = false
+    }
+
+    func scheduleRender(immediatePreview: Bool) {
+        guard activeModule == .develop, let photo = activePhoto else { return }
+
+        previewRenderTask?.cancel()
+        fullRenderTask?.cancel()
+        renderGeneration &+= 1
+        let generation = renderGeneration
+        let targetPhotoID = photo.id
+        let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
+        let uncropped = isCropToolActive && !showBeforeAfter
+
+        let maxDim = Int(max(canvasPixelSize.width, canvasPixelSize.height))
+        let previewMaxPixelSize = max(640, min(2400, maxDim))
+
+        previewRenderTask = Task { [weak self] in
+            guard let self else { return }
+            if !immediatePreview {
+                do {
+                    try await Task.sleep(for: .milliseconds(20))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, self.renderGeneration == generation else { return }
+
+            guard let pipeline = await self.ensureSourceLoaded(for: photo) else {
+                self.isRendering = false
+                return
+            }
+            guard !Task.isCancelled, self.renderGeneration == generation else { return }
+
+            self.isRendering = true
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let shouldComputeHistogram = (now - self.lastHistogramTime) >= 0.1 || immediatePreview
+            if shouldComputeHistogram {
+                self.lastHistogramTime = now
+            }
+
+            let output = await Task.detached(priority: .userInitiated) { () -> (CGImage?, CGSize, Histogram?) in
+                if Task.isCancelled { return (nil, .zero, nil) }
+                do {
+                    let quality = RenderQuality.preview(maxPixelSize: previewMaxPixelSize)
+                    let ciImage = uncropped
+                        ? try pipeline.renderUncropped(effectiveSettings, quality: quality)
+                        : try pipeline.render(effectiveSettings, quality: quality)
+                    if Task.isCancelled { return (nil, .zero, nil) }
+                    let cgImage = RenderContext.shared.makeCGImage(ciImage)
+                    let hist: Histogram? = shouldComputeHistogram
+                        ? HistogramCalculator.compute(ciImage, context: .shared)
+                        : nil
+                    let size = ciImage.extent.size
+                    return (cgImage, size, hist)
+                } catch {
+                    return (nil, .zero, nil)
+                }
+            }.value
+
+            guard !Task.isCancelled,
+                  self.renderGeneration == generation,
+                  self.activePhotoID == targetPhotoID else { return }
+
+            if let cg = output.0 {
+                self.renderedImage = cg
+                self.renderedImageSize = output.1
+            }
+            if let hist = output.2 {
+                self.histogram = hist
+            }
+            self.isRendering = false
+
+            if !self.isDraggingSlider {
+                self.scheduleFullQualityRefine(forGeneration: generation)
+            }
+        }
+    }
+
+    private func scheduleFullQualityRefine(forGeneration existingGeneration: UInt64? = nil) {
+        guard activeModule == .develop, let photo = activePhoto else { return }
+        fullRenderTask?.cancel()
+
+        let generation = existingGeneration ?? renderGeneration
+        let targetPhotoID = photo.id
+        let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
+        let uncropped = isCropToolActive && !showBeforeAfter
+
+        fullRenderTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(300))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  !self.isDraggingSlider,
+                  self.renderGeneration == generation,
+                  self.activePhotoID == targetPhotoID else { return }
+
+            guard let pipeline = await self.ensureSourceLoaded(for: photo) else { return }
+            guard !Task.isCancelled, self.renderGeneration == generation else { return }
+
+            let output = await Task.detached(priority: .utility) { () -> (CGImage?, CGSize, Histogram?) in
+                if Task.isCancelled { return (nil, .zero, nil) }
+                do {
+                    let ciImage = uncropped
+                        ? try pipeline.renderUncropped(effectiveSettings, quality: .full)
+                        : try pipeline.render(effectiveSettings, quality: .full)
+                    if Task.isCancelled { return (nil, .zero, nil) }
+                    let cgImage = RenderContext.shared.makeCGImage(ciImage)
+                    let hist = HistogramCalculator.compute(ciImage, context: .shared)
+                    return (cgImage, ciImage.extent.size, hist)
+                } catch {
+                    return (nil, .zero, nil)
+                }
+            }.value
+
+            guard !Task.isCancelled,
+                  self.renderGeneration == generation,
+                  self.activePhotoID == targetPhotoID else { return }
+
+            if let cg = output.0 {
+                self.renderedImage = cg
+                self.renderedImageSize = output.1
+            }
+            if let hist = output.2 {
+                self.histogram = hist
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    func showToast(_ message: String) {
+        statusClearTask?.cancel()
+        statusMessage = message
+        statusClearTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(2.5))
+            } catch {
+                return
+            }
+            self?.statusMessage = nil
+        }
+    }
+}

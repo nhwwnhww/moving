@@ -1,0 +1,116 @@
+import AppKit
+import SwiftUI
+
+@main
+struct RawLabApp: App {
+    @StateObject private var appState = AppState()
+
+    init() {
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    var body: some Scene {
+        WindowGroup("RawLab") {
+            ContentView(appState: appState)
+                .frame(minWidth: 1080, minHeight: 700)
+                .preferredColorScheme(.dark)
+        }
+        .defaultSize(width: 1440, height: 900)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Import Folder or Photos…") {
+                    appState.importViaPanel()
+                }
+                .keyboardShortcut("o", modifiers: [.command])
+
+                Button("Export…") {
+                    appState.isExportSheetPresented = true
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(appState.exportTargets.isEmpty)
+            }
+
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") {
+                    appState.undo()
+                }
+                .keyboardShortcut("z", modifiers: [.command])
+                .disabled(!(appState.activePhoto?.canUndo ?? false))
+
+                Button("Redo") {
+                    appState.redo()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!(appState.activePhoto?.canRedo ?? false))
+
+                Divider()
+
+                Button("Copy Edit Settings") {
+                    appState.copySettings()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(appState.activePhoto == nil)
+
+                Button("Paste Edit Settings") {
+                    appState.pasteSettings()
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .disabled(appState.copiedSettings == nil || appState.targetPhotosForBatchAction.isEmpty)
+
+                Button("Reset All Settings") {
+                    appState.resetAllSettings()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(appState.targetPhotosForBatchAction.isEmpty)
+            }
+
+            CommandMenu("View") {
+                Button("Library") {
+                    appState.setModule(.library)
+                }
+                Button("Develop") {
+                    appState.setModule(.develop)
+                }
+                Divider()
+                Button("Toggle Fit / 100% Zoom") {
+                    appState.isZoomedTo100.toggle()
+                }
+                .disabled(appState.activeModule != .develop)
+                Button("Toggle Before / After") {
+                    appState.showBeforeAfter.toggle()
+                }
+                .disabled(appState.activeModule != .develop)
+                Button("Toggle Crop Tool") {
+                    appState.isCropToolActive.toggle()
+                }
+                .disabled(appState.activeModule != .develop)
+            }
+
+            CommandMenu("Photo") {
+                Button("Previous Photo") {
+                    appState.selectPreviousPhoto()
+                }
+                Button("Next Photo") {
+                    appState.selectNextPhoto()
+                }
+                Divider()
+                Button("Pick (Flag)") {
+                    appState.setFlag(.pick)
+                }
+                Button("Reject") {
+                    appState.setFlag(.reject)
+                }
+                Button("Unflag") {
+                    appState.setFlag(.none)
+                }
+                Divider()
+                ForEach(0...5, id: \.self) { stars in
+                    Button("Set Rating \(stars)") {
+                        appState.setRating(stars)
+                    }
+                }
+            }
+        }
+    }
+}
