@@ -92,6 +92,8 @@ enum LibRawDecoder {
             throw RawDecodeError.decodeFailed("libraw_unpack failed with code \(unpackErr)")
         }
 
+        applyOpticalBlackCorrectionIfNeeded(raw)
+
         raw.pointee.params.output_bps = 16
         raw.pointee.params.gamm.0 = 1.0
         raw.pointee.params.gamm.1 = 1.0
@@ -99,6 +101,7 @@ enum LibRawDecoder {
         raw.pointee.params.use_camera_wb = 1
         raw.pointee.params.use_auto_wb = 0
         raw.pointee.params.output_color = 1 // sRGB primaries (linear with gamm=(1,1))
+        raw.pointee.params.highlight = 2    // blend highlight recovery without magenta clipping
         raw.pointee.params.half_size = halfSize ? 1 : 0
         raw.pointee.params.user_flip = -1
 
@@ -163,6 +166,142 @@ enum LibRawDecoder {
             )
         }
         return image
+    }
+
+    @discardableResult
+    private static func applyOpticalBlackCorrectionIfNeeded(_ raw: UnsafeMutablePointer<libraw_data_t>) -> Double? {
+        guard raw.pointee.color.black == 0,
+              let rawImage = raw.pointee.rawdata.raw_image else {
+            return nil
+        }
+
+        let rawW = Int(raw.pointee.sizes.raw_width)
+        let rawH = Int(raw.pointee.sizes.raw_height)
+        let leftMargin = Int(raw.pointee.sizes.left_margin)
+        let topMargin = Int(raw.pointee.sizes.top_margin)
+        guard let measuredBlack = measureOpticalBlack(
+            rawImage: rawImage,
+            rawWidth: rawW,
+            rawHeight: rawH,
+            leftMargin: leftMargin,
+            topMargin: topMargin
+        ),
+        measuredBlack >= 64,
+        measuredBlack < Double(raw.pointee.color.maximum) / 4.0 else {
+            return nil
+        }
+
+        raw.pointee.params.user_black = Int32(measuredBlack.rounded())
+        raw.pointee.params.user_cblack.0 = 0
+        raw.pointee.params.user_cblack.1 = 0
+        raw.pointee.params.user_cblack.2 = 0
+        raw.pointee.params.user_cblack.3 = 0
+        zeroColorCBlack(in: raw)
+        return measuredBlack
+    }
+
+    private static func cblackPointer(in raw: UnsafeMutablePointer<libraw_data_t>) -> UnsafeMutablePointer<UInt32>? {
+        guard let blackOffset = MemoryLayout<libraw_colordata_t>.offset(of: \libraw_colordata_t.black) else {
+            return nil
+        }
+        let cblackBytes = Int(LIBRAW_CBLACK_SIZE) * MemoryLayout<UInt32>.size
+        let cblackOffset = blackOffset - cblackBytes
+        guard cblackOffset >= 0 else { return nil }
+        return withUnsafeMutablePointer(to: &raw.pointee.color) { colorPtr in
+            UnsafeMutableRawPointer(colorPtr)
+                .advanced(by: cblackOffset)
+                .assumingMemoryBound(to: UInt32.self)
+        }
+    }
+
+    private static func zeroColorCBlack(in raw: UnsafeMutablePointer<libraw_data_t>) {
+        guard let ptr = cblackPointer(in: raw) else { return }
+        for i in 0..<4 {
+            ptr[i] = 0
+        }
+    }
+
+    static func inspectBlackLevelsAfterProcess(url: URL) -> (
+        initialBlack: UInt32,
+        initialCBlack: [UInt32],
+        measuredBlack: Double?,
+        userBlack: Int32,
+        finalBlack: UInt32,
+        finalCBlack: [UInt32]
+    )? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let raw = libraw_init(0) else { return nil }
+        defer { libraw_close(raw) }
+
+        guard url.path.withCString({ libraw_open_file(raw, $0) }) == LIBRAW_SUCCESS.rawValue,
+              libraw_unpack(raw) == LIBRAW_SUCCESS.rawValue else {
+            return nil
+        }
+
+        let initialBlack = raw.pointee.color.black
+        let initialCBlack: [UInt32] = cblackPointer(in: raw).map { ptr in (0..<4).map { ptr[$0] } } ?? []
+        let measured = applyOpticalBlackCorrectionIfNeeded(raw)
+        let userBlack = raw.pointee.params.user_black
+
+        raw.pointee.params.output_bps = 16
+        raw.pointee.params.gamm.0 = 1.0
+        raw.pointee.params.gamm.1 = 1.0
+        raw.pointee.params.no_auto_bright = 1
+        raw.pointee.params.use_camera_wb = 1
+        raw.pointee.params.use_auto_wb = 0
+        raw.pointee.params.output_color = 1
+        raw.pointee.params.highlight = 2
+        raw.pointee.params.half_size = 1
+        raw.pointee.params.user_flip = -1
+
+        guard libraw_dcraw_process(raw) == LIBRAW_SUCCESS.rawValue else { return nil }
+        let finalBlack = raw.pointee.color.black
+        let finalCBlack: [UInt32] = cblackPointer(in: raw).map { ptr in (0..<4).map { ptr[$0] } } ?? []
+        return (initialBlack, initialCBlack, measured, userBlack, finalBlack, finalCBlack)
+    }
+
+    private static func measureOpticalBlack(
+        rawImage: UnsafePointer<UInt16>,
+        rawWidth: Int,
+        rawHeight: Int,
+        leftMargin: Int,
+        topMargin: Int
+    ) -> Double? {
+        guard rawWidth > 0, rawHeight > 0 else { return nil }
+
+        let xRange: Range<Int>
+        let yRange: Range<Int>
+        if leftMargin > 32 {
+            let xStart = 16
+            let xEnd = min(rawWidth, leftMargin - 16)
+            let yStart = max(0, topMargin)
+            let yEnd = min(rawHeight, rawHeight - 16)
+            guard xStart < xEnd, yStart < yEnd else { return nil }
+            xRange = xStart..<xEnd
+            yRange = yStart..<yEnd
+        } else if topMargin > 16 {
+            let yStart = 8
+            let yEnd = min(rawHeight, topMargin - 8)
+            let xStart = max(0, leftMargin)
+            let xEnd = min(rawWidth, rawWidth - 16)
+            guard xStart < xEnd, yStart < yEnd else { return nil }
+            xRange = xStart..<xEnd
+            yRange = yStart..<yEnd
+        } else {
+            return nil
+        }
+
+        var sum: UInt64 = 0
+        var count: UInt64 = 0
+        for y in yRange {
+            let rowBase = y * rawWidth
+            for x in xRange {
+                sum += UInt64(rawImage[rowBase + x])
+                count += 1
+            }
+        }
+        guard count > 0 else { return nil }
+        return Double(sum) / Double(count)
     }
 
     private static func orientationFromLibRawFlip(_ flip: Int) -> CGImagePropertyOrientation {

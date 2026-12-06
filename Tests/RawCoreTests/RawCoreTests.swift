@@ -469,18 +469,33 @@ final class RawCoreTests: XCTestCase {
         print("Cached half-size makeImage with edits took \(String(format: "%.4f", cachedTime))s")
         XCTAssertLessThan(cachedTime, 0.05)
 
-        // Render and verify non-black pixels
+        // Render and verify non-black pixels, no purple/magenta cast, and proper shadow black floor
         let ctx = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!])
-        let cg = try XCTUnwrap(ctx.createCGImage(cachedCI, from: cachedCI.extent, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!))
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let cg = try XCTUnwrap(ctx.createCGImage(cachedCI, from: cachedCI.extent, format: .RGBA8, colorSpace: srgb))
         XCTAssertEqual(cg.width, Int(cachedCI.extent.width.rounded()))
         XCTAssertEqual(cg.height, Int(cachedCI.extent.height.rounded()))
-        let centerRGB = sampleRGBA(from: cg, x: cg.width / 2, y: cg.height / 2)
-        let cornerRGB = sampleRGBA(from: cg, x: cg.width / 4, y: cg.height / 4)
-        print("Sampled RGB center=\(centerRGB), quarter=\(cornerRGB)")
-        XCTAssertTrue(
-            Int(centerRGB.r) + Int(centerRGB.g) + Int(centerRGB.b) + Int(cornerRGB.r) + Int(cornerRGB.g) + Int(cornerRGB.b) > 0,
-            "Decoded CR3 image must not be all black"
-        )
+
+        // Also inspect as-shot unedited half-size image for color balance & shadow floor
+        var asShotOpts = RawDecodeOptions()
+        asShotOpts.scaleFactor = 0.25
+        let asShotCI = try source.makeImage(options: asShotOpts)
+        let asShotCG = try XCTUnwrap(ctx.createCGImage(asShotCI, from: asShotCI.extent, format: .RGBA8, colorSpace: srgb))
+        let stats = computeRGBAStats(from: asShotCG)
+        print("As-shot R6 V stats: avgR=\(String(format: "%.1f", stats.avgR)), avgG=\(String(format: "%.1f", stats.avgG)), avgB=\(String(format: "%.1f", stats.avgB)), p01Luma=\(String(format: "%.1f", stats.p01Luma))")
+
+        XCTAssertGreaterThan(stats.avgG, 5.0)
+        XCTAssertLessThan(stats.avgR, stats.avgG * 1.35, "Red channel should not show purple cast over green")
+        XCTAssertLessThan(stats.avgB, stats.avgG * 1.35, "Blue channel should not show purple cast over green")
+        XCTAssertLessThan(stats.p01Luma, 30.0, "Dark shadow pixels should be near black, not lifted to ~20%")
+
+        let blackInfo = try XCTUnwrap(LibRawDecoder.inspectBlackLevelsAfterProcess(url: sampleURL))
+        print("LibRaw black levels: initialBlack=\(blackInfo.initialBlack), initialCBlack=\(blackInfo.initialCBlack), measured=\(blackInfo.measuredBlack ?? -1), userBlack=\(blackInfo.userBlack), finalBlack=\(blackInfo.finalBlack), finalCBlack=\(blackInfo.finalCBlack)")
+        if blackInfo.initialBlack == 0 {
+            XCTAssertGreaterThanOrEqual(blackInfo.userBlack, 400)
+            XCTAssertLessThanOrEqual(blackInfo.userBlack, 650)
+            XCTAssertEqual(blackInfo.finalCBlack, [0, 0, 0, 0])
+        }
 
         // Full-res decode extent matches nativeSize
         let t2 = CFAbsoluteTimeGetCurrent()
@@ -611,6 +626,45 @@ final class RawCoreTests: XCTestCase {
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
         let idx = (y * w + x) * 4
         return (pixels[idx], pixels[idx + 1], pixels[idx + 2])
+    }
+
+    private func computeRGBAStats(from cgImage: CGImage) -> (avgR: Double, avgG: Double, avgB: Double, p01Luma: Double) {
+        let w = cgImage.width
+        let h = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let count = w * h
+        var sumR = 0.0
+        var sumG = 0.0
+        var sumB = 0.0
+        var lumas: [Double] = []
+        lumas.reserveCapacity(count / 16 + 1)
+
+        for i in stride(from: 0, to: count * 4, by: 4) {
+            let r = Double(pixels[i])
+            let g = Double(pixels[i + 1])
+            let b = Double(pixels[i + 2])
+            sumR += r
+            sumG += g
+            sumB += b
+            if (i / 4) % 16 == 0 {
+                lumas.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
+            }
+        }
+        lumas.sort()
+        let p01Index = max(0, min(lumas.count - 1, Int(Double(lumas.count) * 0.01)))
+        return (sumR / Double(count), sumG / Double(count), sumB / Double(count), lumas[p01Index])
     }
 
     private func assertPixelIsReddish(_ cgImage: CGImage, x: Int, y: Int, file: StaticString = #filePath, line: UInt = #line) {
