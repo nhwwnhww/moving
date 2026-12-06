@@ -392,4 +392,199 @@ final class IntegrationTests: XCTestCase {
         XCTAssertGreaterThan(readBack.cgImage.height, 0)
         XCTAssertEqual(readBack.cgImage.colorSpace?.name, CGColorSpace.sRGB)
     }
+
+    // MARK: - Portrait Orientation Integration Tests (CR3 CMT1 & EXIF 6 Bitmap)
+
+    func testSyntheticPortraitCR3CMT1Orientation6PipelineAndExport() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sRGB = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let landscapeCG = try makeGradientCGImage(width: 240, height: 160, bitsPerComponent: 8, colorSpace: sRGB)
+
+        let jpegMutable = NSMutableData()
+        let jpegDest = try XCTUnwrap(CGImageDestinationCreateWithData(jpegMutable, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(jpegDest, landscapeCG, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(jpegDest))
+        let landscapeJPEGData = jpegMutable as Data
+
+        let cr3Data = makeSyntheticCR3WithCMT1(jpegPayload: landscapeJPEGData, orientation: 6)
+        let cr3URL = tempDir.appendingPathComponent("portrait_cmt1.cr3")
+        try cr3Data.write(to: cr3URL)
+
+        let source = try RawImageSource(url: cr3URL)
+        XCTAssertEqual(source.mode, .embeddedPreview)
+        XCTAssertEqual(source.orientation, .right)
+        XCTAssertEqual(source.nativeSize, CGSize(width: 160, height: 240))
+
+        let pipeline = EditPipeline(source: source)
+
+        var settings = EditSettings.default
+        settings.contrast = 12
+        settings.vibrance = 10
+
+        let previewCI = try pipeline.render(settings, quality: .preview(maxPixelSize: 120))
+        XCTAssertLessThan(previewCI.extent.width, previewCI.extent.height)
+        XCTAssertEqual(previewCI.extent.width, 80, accuracy: 2)
+        XCTAssertEqual(previewCI.extent.height, 120, accuracy: 2)
+
+        let fullCI = try pipeline.render(settings, quality: .full)
+        XCTAssertLessThan(fullCI.extent.width, fullCI.extent.height)
+        XCTAssertEqual(fullCI.extent.width, 160, accuracy: 1)
+        XCTAssertEqual(fullCI.extent.height, 240, accuracy: 1)
+
+        var exportOpts = ExportOptions()
+        exportOpts.format = .jpeg
+        exportOpts.colorSpace = .sRGB
+        let exportDir = tempDir.appendingPathComponent("export", isDirectory: true)
+        let exportedURL = try await Exporter.export(source: source, settings: settings, options: exportOpts, toFolder: exportDir)
+
+        let readBack = try readExportedImageInfo(at: exportedURL)
+        XCTAssertLessThan(readBack.cgImage.width, readBack.cgImage.height)
+        XCTAssertEqual(readBack.cgImage.width, 160)
+        XCTAssertEqual(readBack.cgImage.height, 240)
+        let topOrient = (readBack.properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+        XCTAssertTrue(topOrient == nil || topOrient == 1, "Expected exported orientation 1 or nil, got \(String(describing: topOrient))")
+        if let tiff = readBack.properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let tiffOrient = (tiff[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue {
+            XCTAssertEqual(tiffOrient, 1)
+        }
+    }
+
+    func testPortraitJPEGEXIFOrientation6BitmapPipelineAndExport() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sRGB = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let landscapeCG = try makeGradientCGImage(width: 240, height: 160, bitsPerComponent: 8, colorSpace: sRGB)
+        let jpegURL = tempDir.appendingPathComponent("portrait_exif6.jpg")
+        try writeImage(
+            landscapeCG,
+            to: jpegURL,
+            utType: .jpeg,
+            properties: [
+                kCGImageDestinationLossyCompressionQuality: 0.95,
+                kCGImagePropertyOrientation: 6,
+                kCGImagePropertyTIFFDictionary: [
+                    kCGImagePropertyTIFFMake: "Canon",
+                    kCGImagePropertyTIFFModel: "Canon EOS R6",
+                    kCGImagePropertyTIFFOrientation: 6
+                ]
+            ]
+        )
+
+        let source = try RawImageSource(url: jpegURL)
+        XCTAssertEqual(source.mode, .bitmap)
+        XCTAssertEqual(source.orientation, .right)
+        XCTAssertEqual(source.nativeSize, CGSize(width: 160, height: 240))
+
+        let pipeline = EditPipeline(source: source)
+        var settings = EditSettings.default
+        settings.exposure = 0.25
+        settings.saturation = 10
+
+        let previewCI = try pipeline.render(settings, quality: .preview(maxPixelSize: 120))
+        XCTAssertLessThan(previewCI.extent.width, previewCI.extent.height)
+        XCTAssertEqual(previewCI.extent.width, 80, accuracy: 2)
+        XCTAssertEqual(previewCI.extent.height, 120, accuracy: 2)
+
+        let fullCI = try pipeline.render(settings, quality: .full)
+        XCTAssertLessThan(fullCI.extent.width, fullCI.extent.height)
+        XCTAssertEqual(fullCI.extent.width, 160, accuracy: 1)
+        XCTAssertEqual(fullCI.extent.height, 240, accuracy: 1)
+
+        var exportOpts = ExportOptions()
+        exportOpts.format = .jpeg
+        exportOpts.colorSpace = .sRGB
+        let exportDir = tempDir.appendingPathComponent("export", isDirectory: true)
+        let exportedURL = try await Exporter.export(source: source, settings: settings, options: exportOpts, toFolder: exportDir)
+
+        let readBack = try readExportedImageInfo(at: exportedURL)
+        XCTAssertLessThan(readBack.cgImage.width, readBack.cgImage.height)
+        XCTAssertEqual(readBack.cgImage.width, 160)
+        XCTAssertEqual(readBack.cgImage.height, 240)
+        let topOrient = (readBack.properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+        XCTAssertTrue(topOrient == nil || topOrient == 1, "Expected exported orientation 1 or nil, got \(String(describing: topOrient))")
+        if let tiff = readBack.properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let tiffOrient = (tiff[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue {
+            XCTAssertEqual(tiffOrient, 1)
+        }
+    }
+
+    private func makeSyntheticCR3WithCMT1(jpegPayload: Data, orientation: UInt16) -> Data {
+        func u16le(_ v: UInt16) -> Data {
+            var val = v.littleEndian
+            return Data(bytes: &val, count: 2)
+        }
+        func u32le(_ v: UInt32) -> Data {
+            var val = v.littleEndian
+            return Data(bytes: &val, count: 4)
+        }
+        func u32be(_ v: UInt32) -> Data {
+            var val = v.bigEndian
+            return Data(bytes: &val, count: 4)
+        }
+        func u64be(_ v: UInt64) -> Data {
+            var val = v.bigEndian
+            return Data(bytes: &val, count: 8)
+        }
+        func box(_ type: String, payload: Data) -> Data {
+            var out = u32be(UInt32(8 + payload.count))
+            out.append(contentsOf: type.utf8.prefix(4))
+            out.append(payload)
+            return out
+        }
+
+        var ftypPayload = Data("crx ".utf8)
+        ftypPayload.append(u32be(0))
+        ftypPayload.append(contentsOf: "crx isom".utf8)
+        let ftyp = box("ftyp", payload: ftypPayload)
+
+        var tiff = Data([0x49, 0x49])
+        tiff.append(u16le(0x002A))
+        tiff.append(u32le(8))
+        tiff.append(u16le(1))
+        tiff.append(u16le(0x0112))
+        tiff.append(u16le(3))
+        tiff.append(u32le(1))
+        tiff.append(u16le(orientation))
+        tiff.append(u16le(0))
+        tiff.append(u32le(0))
+        let cmt1 = box("CMT1", payload: tiff)
+
+        let canonUUID: [UInt8] = [
+            0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0,
+            0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48
+        ]
+        var uuidPayload = Data(canonUUID)
+        uuidPayload.append(cmt1)
+        let uuidBox = box("uuid", payload: uuidPayload)
+
+        func makeMoov(sampleOffset: UInt64) -> Data {
+            var stsdPayload = u32be(0)
+            stsdPayload.append(u32be(1))
+            stsdPayload.append(box("CRAW", payload: Data(repeating: 0, count: 78)))
+            let stsd = box("stsd", payload: stsdPayload)
+
+            var stszPayload = u32be(0)
+            stszPayload.append(u32be(0))
+            stszPayload.append(u32be(1))
+            stszPayload.append(u32be(UInt32(jpegPayload.count)))
+            let stsz = box("stsz", payload: stszPayload)
+
+            var co64Payload = u32be(0)
+            co64Payload.append(u32be(1))
+            co64Payload.append(u64be(sampleOffset))
+            let co64 = box("co64", payload: co64Payload)
+
+            let trak = box("trak", payload: box("mdia", payload: box("minf", payload: box("stbl", payload: stsd + stsz + co64))))
+            return box("moov", payload: trak + uuidBox)
+        }
+
+        let placeholderMoov = makeMoov(sampleOffset: 0)
+        let mdatPayloadOffset = UInt64(ftyp.count + placeholderMoov.count + 8)
+        let moov = makeMoov(sampleOffset: mdatPayloadOffset)
+        let mdat = box("mdat", payload: jpegPayload)
+        return ftyp + moov + mdat
+    }
 }
