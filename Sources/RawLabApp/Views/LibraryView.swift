@@ -207,8 +207,8 @@ struct LibraryThumbnailCell: View {
                 if let cgImage = photo.thumbnail {
                     Image(decorative: cgImage, scale: 1.0, orientation: .up)
                         .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .padding(4)
+                        .scaledToFit()
+                        .padding(6)
                 } else if photo.loadError != nil {
                     VStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle")
@@ -249,13 +249,15 @@ struct LibraryThumbnailCell: View {
                                 .padding(.vertical, 2)
                                 .background(Color.black.opacity(0.7))
                                 .cornerRadius(3)
+                                .help(photo.source?.nativeDecodeFailureReason ?? (mode == .embeddedPreview ? "Embedded preview" : "Bitmap image"))
                         }
                     }
                     .padding(6)
                     Spacer()
                 }
             }
-            .frame(height: cellSize * 0.72)
+            .frame(maxWidth: .infinity)
+            .aspectRatio(1, contentMode: .fit)
             .clipped()
             .opacity(photo.flag == .reject ? 0.42 : 1.0)
 

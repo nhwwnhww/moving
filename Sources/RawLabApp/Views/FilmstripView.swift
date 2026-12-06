@@ -37,7 +37,7 @@ struct FilmstripView: View {
                 }
             }
         }
-        .frame(height: 96)
+        .frame(height: 102)
         .background(Color(white: 0.14))
         .overlay(
             Rectangle()
@@ -63,8 +63,8 @@ private struct FilmstripItemView: View {
                 if let cgImage = photo.thumbnail {
                     Image(decorative: cgImage, scale: 1.0, orientation: .up)
                         .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .padding(2)
+                        .scaledToFit()
+                        .padding(3)
                 } else {
                     Image(systemName: "photo")
                         .font(.system(size: 16))
@@ -83,7 +83,7 @@ private struct FilmstripItemView: View {
                         .padding(3)
                 }
             }
-            .frame(width: 86, height: 60)
+            .frame(width: 66, height: 66)
             .clipped()
             .opacity(photo.flag == .reject ? 0.45 : 1.0)
 
@@ -99,7 +99,7 @@ private struct FilmstripItemView: View {
                         .foregroundColor(.yellow)
                 }
             }
-            .frame(width: 86)
+            .frame(width: 70)
         }
         .padding(3)
         .background(isActive ? Color(white: 0.28) : (isSelected ? Color(white: 0.22) : Color(white: 0.16)))

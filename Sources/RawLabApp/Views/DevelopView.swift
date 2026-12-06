@@ -87,6 +87,7 @@ struct DevelopView: View {
                                 let displayW = imgW / scale
                                 let displayH = imgH / scale
                                 Image(decorative: cgImage, scale: scale, orientation: .up)
+                                    .resizable()
                                     .frame(width: displayW, height: displayH)
                                     .offset(panOffset)
                                     .frame(width: canvasSize.width, height: canvasSize.height)
@@ -202,6 +203,7 @@ struct DevelopView: View {
                             .padding(.vertical, 5)
                             .background(Color.black.opacity(0.75))
                             .cornerRadius(6)
+                            .help(photo.source?.nativeDecodeFailureReason ?? "Rendered from \(mode == .embeddedPreview ? "embedded preview" : "bitmap image")")
                         }
 
                         Spacer()

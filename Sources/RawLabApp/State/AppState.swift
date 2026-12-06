@@ -603,8 +603,22 @@ final class AppState: ObservableObject {
         let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
         let uncropped = isCropToolActive && !showBeforeAfter
 
-        let maxDim = Int(max(canvasPixelSize.width, canvasPixelSize.height))
-        let previewMaxPixelSize = max(640, min(2400, maxDim))
+        let previewMaxPixelSize: Int = {
+            if let native = photo.source?.nativeSize, native.width > 0, native.height > 0 {
+                let turns = ((effectiveSettings.crop.quarterTurns % 4) + 4) % 4
+                let oriented = (turns % 2 == 1)
+                    ? CGSize(width: native.height, height: native.width)
+                    : native
+                let fitScale = min(
+                    max(1, canvasPixelSize.width) / oriented.width,
+                    max(1, canvasPixelSize.height) / oriented.height
+                )
+                let fittedLong = Int((max(oriented.width, oriented.height) * fitScale).rounded())
+                return max(640, min(2400, fittedLong))
+            }
+            let maxDim = Int(max(canvasPixelSize.width, canvasPixelSize.height))
+            return max(640, min(2400, maxDim))
+        }()
 
         previewRenderTask = Task { [weak self] in
             guard let self else { return }
