@@ -421,6 +421,76 @@ final class RawCoreTests: XCTestCase {
         XCTAssertEqual(CR3Container.orientation(from: rot180URL), 3)
     }
 
+    func testLibRawProbeAndDecodeRejectsInvalidData() throws {
+        let missingURL = tempDir.appendingPathComponent("missing.cr3")
+        XCTAssertNil(LibRawDecoder.probe(url: missingURL))
+        XCTAssertThrowsError(try LibRawDecoder.decodeLinear16Bit(url: missingURL, halfSize: true))
+
+        let jpegURL = tempDir.appendingPathComponent("not_raw.jpg")
+        try makeValidJPEGData(width: 32, height: 24).write(to: jpegURL)
+        XCTAssertNil(LibRawDecoder.probe(url: jpegURL))
+        XCTAssertThrowsError(try LibRawDecoder.decodeLinear16Bit(url: jpegURL, halfSize: true))
+    }
+
+    func testSampleCR3LibRawNativeDecode() throws {
+        guard let samplePath = ProcessInfo.processInfo.environment["RAWLAB_SAMPLE_CR3"],
+              !samplePath.isEmpty else {
+            throw XCTSkip("RAWLAB_SAMPLE_CR3 not set")
+        }
+        let sampleURL = URL(fileURLWithPath: samplePath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sampleURL.path))
+
+        let source = try RawImageSource(url: sampleURL)
+        XCTAssertEqual(source.mode, .nativeRAW)
+        XCTAssertNil(source.nativeDecodeFailureReason)
+        XCTAssertGreaterThan(source.nativeSize.width, 0)
+        XCTAssertGreaterThan(source.nativeSize.height, 0)
+        print("Sample CR3: model=\(source.metadata.cameraModel ?? "nil"), size=\(source.nativeSize), asShotWB=(\(source.asShotTemperature ?? -1), \(source.asShotTint ?? -1))")
+
+        // Cold half-size decode
+        var opts = RawDecodeOptions()
+        opts.scaleFactor = 0.25
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let halfCI = try source.makeImage(options: opts)
+        let coldHalfTime = CFAbsoluteTimeGetCurrent() - t0
+        print("Cold half-size makeImage took \(String(format: "%.3f", coldHalfTime))s, extent=\(halfCI.extent)")
+        XCTAssertEqual(halfCI.extent.origin, .zero)
+        XCTAssertEqual(halfCI.extent.width, source.nativeSize.width * 0.25, accuracy: 2.0)
+        XCTAssertEqual(halfCI.extent.height, source.nativeSize.height * 0.25, accuracy: 2.0)
+
+        // Cached half-size decode with slider edits must be fast (no re-unpack)
+        opts.exposure = 0.5
+        opts.temperature = (source.asShotTemperature ?? 5500) + 500
+        opts.luminanceNoiseReduction = 0.2
+        opts.sharpness = 0.3
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let cachedCI = try source.makeImage(options: opts)
+        let cachedTime = CFAbsoluteTimeGetCurrent() - t1
+        print("Cached half-size makeImage with edits took \(String(format: "%.4f", cachedTime))s")
+        XCTAssertLessThan(cachedTime, 0.05)
+
+        // Render and verify non-black pixels
+        let ctx = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!])
+        let cg = try XCTUnwrap(ctx.createCGImage(cachedCI, from: cachedCI.extent, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!))
+        XCTAssertEqual(cg.width, Int(cachedCI.extent.width.rounded()))
+        XCTAssertEqual(cg.height, Int(cachedCI.extent.height.rounded()))
+        let centerRGB = sampleRGBA(from: cg, x: cg.width / 2, y: cg.height / 2)
+        let cornerRGB = sampleRGBA(from: cg, x: cg.width / 4, y: cg.height / 4)
+        print("Sampled RGB center=\(centerRGB), quarter=\(cornerRGB)")
+        XCTAssertTrue(
+            Int(centerRGB.r) + Int(centerRGB.g) + Int(centerRGB.b) + Int(cornerRGB.r) + Int(cornerRGB.g) + Int(cornerRGB.b) > 0,
+            "Decoded CR3 image must not be all black"
+        )
+
+        // Full-res decode extent matches nativeSize
+        let t2 = CFAbsoluteTimeGetCurrent()
+        let fullCI = try source.makeImage(options: RawDecodeOptions())
+        let fullTime = CFAbsoluteTimeGetCurrent() - t2
+        print("Full-res makeImage took \(String(format: "%.3f", fullTime))s, extent=\(fullCI.extent)")
+        XCTAssertEqual(fullCI.extent.size.width, source.nativeSize.width, accuracy: 1.0)
+        XCTAssertEqual(fullCI.extent.size.height, source.nativeSize.height, accuracy: 1.0)
+    }
+
     // MARK: - Helpers
 
     private func writeTestImage(
