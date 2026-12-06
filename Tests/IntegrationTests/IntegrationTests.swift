@@ -511,6 +511,66 @@ final class IntegrationTests: XCTestCase {
         }
     }
 
+    func testSyntheticPortraitCR3CMT1Orientation6WithExplicitJPEGEXIF1() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sRGB = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let landscapeCG = try makeGradientCGImage(width: 240, height: 160, bitsPerComponent: 8, colorSpace: sRGB)
+
+        let jpegMutable = NSMutableData()
+        let jpegDest = try XCTUnwrap(CGImageDestinationCreateWithData(jpegMutable, UTType.jpeg.identifier as CFString, 1, nil))
+        let jpegProps: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.95,
+            kCGImagePropertyOrientation: 1,
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFOrientation: 1
+            ]
+        ]
+        CGImageDestinationAddImage(jpegDest, landscapeCG, jpegProps as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(jpegDest))
+        let landscapeJPEGWithEXIF1 = jpegMutable as Data
+
+        let cr3Data = makeSyntheticCR3WithCMT1(jpegPayload: landscapeJPEGWithEXIF1, orientation: 6)
+        let cr3URL = tempDir.appendingPathComponent("portrait_cmt1_explicit_exif1.cr3")
+        try cr3Data.write(to: cr3URL)
+
+        let source = try RawImageSource(url: cr3URL)
+        XCTAssertEqual(source.mode, .embeddedPreview)
+        XCTAssertEqual(source.orientation, .right)
+        XCTAssertEqual(source.nativeSize, CGSize(width: 160, height: 240))
+
+        let pipeline = EditPipeline(source: source)
+        let previewCI = try pipeline.render(.default, quality: .preview(maxPixelSize: 120))
+        XCTAssertLessThan(previewCI.extent.width, previewCI.extent.height)
+        XCTAssertEqual(previewCI.extent.width, 80, accuracy: 2)
+        XCTAssertEqual(previewCI.extent.height, 120, accuracy: 2)
+
+        let fullCI = try pipeline.render(.default, quality: .full)
+        XCTAssertLessThan(fullCI.extent.width, fullCI.extent.height)
+        XCTAssertEqual(fullCI.extent.width, 160, accuracy: 1)
+        XCTAssertEqual(fullCI.extent.height, 240, accuracy: 1)
+
+        let thumb = await ThumbnailService.thumbnail(for: cr3URL, maxPixelSize: 120)
+        let unwrappedThumb = try XCTUnwrap(thumb)
+        XCTAssertLessThan(unwrappedThumb.width, unwrappedThumb.height)
+        XCTAssertEqual(unwrappedThumb.width, 80)
+        XCTAssertEqual(unwrappedThumb.height, 120)
+
+        var exportOpts = ExportOptions()
+        exportOpts.format = .jpeg
+        exportOpts.colorSpace = .sRGB
+        let exportDir = tempDir.appendingPathComponent("export", isDirectory: true)
+        let exportedURL = try await Exporter.export(source: source, settings: .default, options: exportOpts, toFolder: exportDir)
+
+        let readBack = try readExportedImageInfo(at: exportedURL)
+        XCTAssertLessThan(readBack.cgImage.width, readBack.cgImage.height)
+        XCTAssertEqual(readBack.cgImage.width, 160)
+        XCTAssertEqual(readBack.cgImage.height, 240)
+        let topOrient = (readBack.properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+        XCTAssertTrue(topOrient == nil || topOrient == 1, "Expected exported orientation 1 or nil, got \(String(describing: topOrient))")
+    }
+
     private func makeSyntheticCR3WithCMT1(jpegPayload: Data, orientation: UInt16) -> Data {
         func u16le(_ v: UInt16) -> Data {
             var val = v.littleEndian
