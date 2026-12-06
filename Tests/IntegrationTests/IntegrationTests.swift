@@ -356,7 +356,8 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: cr3URL.path), "RAWLAB_SAMPLE_CR3 path does not exist: \(cr3Path)")
 
         let source = try RawImageSource(url: cr3URL)
-        XCTAssertTrue(source.mode == .nativeRAW || source.mode == .embeddedPreview)
+        XCTAssertEqual(source.mode, .nativeRAW, "Expected .nativeRAW for \(cr3URL.lastPathComponent), failureReason=\(source.nativeDecodeFailureReason ?? "nil")")
+        XCTAssertNil(source.nativeDecodeFailureReason)
         XCTAssertGreaterThan(source.metadata.pixelWidth, 0)
         XCTAssertGreaterThan(source.metadata.pixelHeight, 0)
 
@@ -367,11 +368,12 @@ final class IntegrationTests: XCTestCase {
 
         let previewStart = CFAbsoluteTimeGetCurrent()
         let previewCI = try pipeline.render(settings, quality: .preview(maxPixelSize: 1600))
-        let previewCG = RenderContext.shared.makeCGImage(previewCI)
+        let previewCG = try XCTUnwrap(RenderContext.shared.makeCGImage(previewCI))
         let previewElapsed = CFAbsoluteTimeGetCurrent() - previewStart
 
-        XCTAssertNotNil(previewCG)
-        print("CR3 mode=\(source.mode), size=\(source.metadata.pixelWidth)x\(source.metadata.pixelHeight), previewElapsed=\(String(format: "%.3f", previewElapsed))s")
+        let sourceIsPortrait = source.metadata.pixelHeight > source.metadata.pixelWidth
+        XCTAssertEqual(previewCG.height > previewCG.width, sourceIsPortrait)
+        print("CR3 mode=\(source.mode), camera=\(source.metadata.cameraModel ?? "nil"), size=\(source.metadata.pixelWidth)x\(source.metadata.pixelHeight), preview=\(previewCG.width)x\(previewCG.height), asShotWB=(\(source.asShotTemperature ?? -1), \(source.asShotTint ?? 0)), previewElapsed=\(String(format: "%.3f", previewElapsed))s")
         XCTAssertLessThan(previewElapsed, 1.5, "Preview render took \(previewElapsed)s, expected < 1.5s")
 
         let tempDir = try makeTempDirectory()
@@ -388,8 +390,9 @@ final class IntegrationTests: XCTestCase {
         print("CR3 JPEG export elapsed=\(String(format: "%.3f", exportElapsed))s -> \(exportedURL.lastPathComponent)")
 
         let readBack = try readExportedImageInfo(at: exportedURL)
-        XCTAssertGreaterThan(readBack.cgImage.width, 0)
-        XCTAssertGreaterThan(readBack.cgImage.height, 0)
+        XCTAssertEqual(readBack.cgImage.width, source.metadata.pixelWidth)
+        XCTAssertEqual(readBack.cgImage.height, source.metadata.pixelHeight)
+        XCTAssertEqual(readBack.cgImage.height > readBack.cgImage.width, sourceIsPortrait)
         XCTAssertEqual(readBack.cgImage.colorSpace?.name, CGColorSpace.sRGB)
     }
 
