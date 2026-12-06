@@ -65,14 +65,25 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
                 return true
             }
 
-            if mods == [.command],
+            if mods == [.command] || mods == [.command, .shift],
                let chars = event.charactersIgnoringModifiers {
-                if chars == "]" {
+                if mods == [.command], chars == "]" {
                     appState.rotateClockwise()
                     return true
-                } else if chars == "[" {
+                } else if mods == [.command], chars == "[" {
                     appState.rotateCounterClockwise()
                     return true
+                } else if appState.activeModule == .develop && !appState.isCropToolActive {
+                    if chars == "=" || chars == "+" {
+                        appState.zoomIn()
+                        return true
+                    } else if mods == [.command], chars == "-" {
+                        appState.zoomOut()
+                        return true
+                    } else if mods == [.command], chars == "0" {
+                        appState.resetZoom()
+                        return true
+                    }
                 }
             }
 
@@ -130,7 +141,7 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
                 return true
             case "z":
                 if appState.activeModule == .develop && !appState.isCropToolActive {
-                    appState.isZoomedTo100.toggle()
+                    appState.toggleFitOr100()
                     return true
                 }
                 return false

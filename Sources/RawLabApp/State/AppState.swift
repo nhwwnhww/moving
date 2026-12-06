@@ -19,18 +19,29 @@ final class AppState: ObservableObject {
     @Published var isCropToolActive: Bool = false {
         didSet {
             if oldValue != isCropToolActive {
+                if isCropToolActive {
+                    resetZoom()
+                }
                 scheduleRender(immediatePreview: true)
             }
         }
     }
+    @Published var zoomScale: CGFloat = 1.0
+    @Published var isPinchingZoom: Bool = false
     @Published var isZoomedTo100: Bool = false {
         didSet {
             if oldValue != isZoomedTo100 {
                 if isZoomedTo100 && activeModule == .develop && !isCropToolActive {
+                    if zoomScale <= 1.01 {
+                        zoomScale = computed100PercentZoomScale()
+                    }
                     scheduleFullQualityRefine(immediate: true)
                 } else if !isZoomedTo100 {
                     fullRenderTask?.cancel()
                     fullRenderTask = nil
+                    if !isPinchingZoom && zoomScale > 1.01 {
+                        zoomScale = 1.0
+                    }
                 }
             }
         }
@@ -115,6 +126,113 @@ final class AppState: ObservableObject {
         guard let dir = workspaceDirectory else { return false }
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    var needsFullQuality: Bool {
+        isZoomedTo100 || zoomScale > 1.25
+    }
+
+    func computed100PercentZoomScale() -> CGFloat {
+        let backingScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        let canvasPtsW = max(1, canvasPixelSize.width / backingScale - 40)
+        let canvasPtsH = max(1, canvasPixelSize.height / backingScale - 40)
+
+        let imgSize: CGSize = {
+            if let native = activePhoto?.source?.nativeSize, native.width > 0, native.height > 0 {
+                let turns = ((activePhoto?.settings.crop.quarterTurns ?? 0) % 4 + 4) % 4
+                let oriented = (turns % 2 == 1) ? CGSize(width: native.height, height: native.width) : native
+                let rect = activePhoto?.settings.crop.rect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+                return CGSize(
+                    width: max(1, oriented.width * rect.width),
+                    height: max(1, oriented.height * rect.height)
+                )
+            }
+            if renderedImageSize.width > 0, renderedImageSize.height > 0 {
+                return renderedImageSize
+            }
+            return CGSize(width: 1200, height: 800)
+        }()
+
+        let fitScale = min(canvasPtsW / imgSize.width, canvasPtsH / imgSize.height)
+        let fitPtsW = max(1, imgSize.width * fitScale)
+        let nativePtsW = imgSize.width / backingScale
+        let ratio = nativePtsW / fitPtsW
+        if !ratio.isFinite { return 2.0 }
+        return max(1.0, min(8.0, ratio))
+    }
+
+    func zoomIn() {
+        guard activeModule == .develop, !isCropToolActive else { return }
+        isZoomedTo100 = false
+        let next = max(1.0, min(8.0, zoomScale * 1.25))
+        zoomScale = next
+        if next > 1.25 {
+            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250)
+        }
+    }
+
+    func zoomOut() {
+        guard activeModule == .develop, !isCropToolActive else { return }
+        isZoomedTo100 = false
+        let next = zoomScale / 1.25
+        if next <= 1.03 {
+            resetZoom()
+        } else {
+            zoomScale = next
+            if next > 1.25 {
+                scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250)
+            }
+        }
+    }
+
+    func resetZoom() {
+        fullRenderTask?.cancel()
+        fullRenderTask = nil
+        isPinchingZoom = false
+        if zoomScale != 1.0 {
+            zoomScale = 1.0
+        }
+        if isZoomedTo100 {
+            isZoomedTo100 = false
+        }
+    }
+
+    func toggleFitOr100() {
+        guard activeModule == .develop, !isCropToolActive else { return }
+        if isZoomedTo100 || zoomScale > 1.01 {
+            resetZoom()
+        } else {
+            zoomScale = computed100PercentZoomScale()
+            isZoomedTo100 = true
+        }
+    }
+
+    func setZoomScaleFromPinch(_ newScale: CGFloat, phaseEnded: Bool) {
+        guard activeModule == .develop, !isCropToolActive, newScale.isFinite else { return }
+        let clamped = max(1.0, min(8.0, newScale))
+        if clamped <= 1.005 {
+            isPinchingZoom = !phaseEnded
+            if phaseEnded {
+                resetZoom()
+            } else {
+                isZoomedTo100 = false
+                zoomScale = 1.0
+            }
+            return
+        }
+
+        isPinchingZoom = !phaseEnded
+        if isZoomedTo100 {
+            isZoomedTo100 = false
+        }
+        zoomScale = clamped
+
+        if phaseEnded && clamped > 1.25 {
+            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250)
+        } else if !phaseEnded {
+            fullRenderTask?.cancel()
+            fullRenderTask = nil
+        }
     }
 
     var activePhoto: PhotoItem? {
@@ -477,7 +595,7 @@ final class AppState: ObservableObject {
         activeModule = module
         if module == .develop {
             cancelRenders()
-            isZoomedTo100 = false
+            resetZoom()
             showBeforeAfter = false
             renderedImage = nil
             renderedImageSize = .zero
@@ -489,6 +607,7 @@ final class AppState: ObservableObject {
             scheduleRender(immediatePreview: true)
         } else {
             isCropToolActive = false
+            resetZoom()
             cancelRenders()
         }
     }
@@ -529,7 +648,7 @@ final class AppState: ObservableObject {
         dragBaselineSettings = nil
         isDraggingSlider = false
         cancelRenders()
-        isZoomedTo100 = false
+        resetZoom()
         showBeforeAfter = false
         if activeModule == .develop {
             renderedImage = nil
@@ -894,7 +1013,7 @@ final class AppState: ObservableObject {
                 renderedImageSize = .zero
                 histogram = nil
                 isCropToolActive = false
-                isZoomedTo100 = false
+                resetZoom()
                 showBeforeAfter = false
             } else if activeModule == .develop {
                 renderedImage = nil
@@ -1088,17 +1207,22 @@ final class AppState: ObservableObject {
 
                 if self.pendingRenderRequest == nil &&
                     !self.isDraggingSlider &&
-                    self.isZoomedTo100 &&
+                    !self.isPinchingZoom &&
+                    self.needsFullQuality &&
                     !self.isCropToolActive {
-                    self.scheduleFullQualityRefine(immediate: false, forGeneration: request.generation)
+                    self.scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250, forGeneration: request.generation)
                 }
             }
         }
     }
 
-    private func scheduleFullQualityRefine(immediate: Bool, forGeneration existingGeneration: UInt64? = nil) {
+    private func scheduleFullQualityRefine(
+        immediate: Bool,
+        delayMilliseconds: Int = 250,
+        forGeneration existingGeneration: UInt64? = nil
+    ) {
         guard activeModule == .develop,
-              isZoomedTo100,
+              needsFullQuality,
               !isCropToolActive,
               let photo = activePhoto else { return }
         fullRenderTask?.cancel()
@@ -1111,14 +1235,15 @@ final class AppState: ObservableObject {
             guard let self else { return }
             if !immediate {
                 do {
-                    try await Task.sleep(for: .milliseconds(300))
+                    try await Task.sleep(for: .milliseconds(delayMilliseconds))
                 } catch {
                     return
                 }
             }
             guard !Task.isCancelled,
                   !self.isDraggingSlider,
-                  self.isZoomedTo100,
+                  !self.isPinchingZoom,
+                  self.needsFullQuality,
                   !self.isCropToolActive,
                   self.activeModule == .develop,
                   self.renderGeneration == generation,

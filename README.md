@@ -58,6 +58,7 @@ On first import (or drag-and-drop), RawLab prompts you to create or select a ded
 - `0`–`5` — Set star rating (0–5)
 - `P` / `X` / `U` — Pick / Reject / Unflag
 - `Z` — Toggle Fit / 100% zoom (in Develop)
+- Trackpad pinch / two-finger double-tap / two-finger scroll — Continuous zoom (cursor-anchored), smart-zoom Fit/100%, and pan when zoomed in (or `Cmd+=` / `Cmd+-` / `Cmd+0`)
 - `\` — Toggle Before / After (in Develop)
 - `Cmd+]` / `Cmd+[` — Rotate 90° clockwise / counter-clockwise
 - `Delete` / `Cmd+Delete` — Delete selected photos (choose **Remove from Library** or **Move to Trash**; also **Delete Rejected** in Library toolbar / Photo menu and right-click context menu)

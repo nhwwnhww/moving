@@ -9,6 +9,17 @@ struct DevelopView: View {
 
     @State private var panOffset: CGSize = .zero
     @State private var dragStartPan: CGSize = .zero
+    @State private var currentCanvasSize: CGSize = .zero
+
+    private var zoomLabel: String {
+        if appState.isCropToolActive || appState.zoomScale <= 1.005 {
+            return "Fit"
+        }
+        if appState.isZoomedTo100 {
+            return "100%"
+        }
+        return "\(Int((appState.zoomScale * 100).rounded()))%"
+    }
 
     var body: some View {
         if let photo = appState.activePhoto {
@@ -41,10 +52,23 @@ struct DevelopView: View {
                 panOffset = .zero
                 dragStartPan = .zero
             }
-            .onChange(of: appState.isZoomedTo100) { _, zoomed in
-                if !zoomed {
+            .onChange(of: appState.zoomScale) { _, newScale in
+                if newScale <= 1.005 {
                     panOffset = .zero
                     dragStartPan = .zero
+                } else if let cg = appState.renderedImage, currentCanvasSize.width > 0 {
+                    let fitted = fittedRect(
+                        imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+                        in: currentCanvasSize,
+                        padding: 20
+                    )
+                    let clamped = clampedPan(
+                        panOffset,
+                        displaySize: CGSize(width: fitted.width * newScale, height: fitted.height * newScale),
+                        canvasSize: currentCanvasSize
+                    )
+                    panOffset = clamped
+                    dragStartPan = clamped
                 }
             }
         } else {
@@ -76,79 +100,76 @@ struct DevelopView: View {
                 GeometryReader { geo in
                     let scale = NSScreen.main?.backingScaleFactor ?? 2.0
                     let canvasSize = geo.size
-                    let effectiveZoom100 = appState.isZoomedTo100 && !appState.isCropToolActive
+                    let effectiveScale: CGFloat = appState.isCropToolActive ? 1.0 : max(1.0, appState.zoomScale)
 
                     ZStack {
                         if let cgImage = appState.renderedImage {
                             let imgW = CGFloat(cgImage.width)
                             let imgH = CGFloat(cgImage.height)
+                            let fitted = fittedRect(
+                                imageSize: CGSize(width: imgW, height: imgH),
+                                in: canvasSize,
+                                padding: 20
+                            )
+                            let displayW = fitted.width * effectiveScale
+                            let displayH = fitted.height * effectiveScale
+                            let displaySize = CGSize(width: displayW, height: displayH)
+                            let activePan = effectiveScale > 1.005
+                                ? clampedPan(panOffset, displaySize: displaySize, canvasSize: canvasSize)
+                                : .zero
 
-                            if effectiveZoom100 {
-                                let displayW = imgW / scale
-                                let displayH = imgH / scale
-                                Image(decorative: cgImage, scale: scale, orientation: .up)
-                                    .resizable()
-                                    .frame(width: displayW, height: displayH)
-                                    .offset(panOffset)
-                                    .frame(width: canvasSize.width, height: canvasSize.height)
-                                    .clipped()
-                                    .contentShape(Rectangle())
-                                    .gesture(
-                                        DragGesture(minimumDistance: 3)
-                                            .onChanged { value in
-                                                let maxX = max(0, (displayW - canvasSize.width) / 2 + 40)
-                                                let maxY = max(0, (displayH - canvasSize.height) / 2 + 40)
-                                                let nextX = dragStartPan.width + value.translation.width
-                                                let nextY = dragStartPan.height + value.translation.height
-                                                panOffset = CGSize(
-                                                    width: max(-maxX, min(maxX, nextX)),
-                                                    height: max(-maxY, min(maxY, nextY))
-                                                )
-                                            }
-                                            .onEnded { _ in
-                                                dragStartPan = panOffset
-                                            }
-                                    )
-                                    .onTapGesture {
-                                        appState.isZoomedTo100 = false
-                                    }
-                            } else {
-                                let fitted = fittedRect(
-                                    imageSize: CGSize(width: imgW, height: imgH),
-                                    in: canvasSize,
-                                    padding: 20
+                            Image(decorative: cgImage, scale: 1.0, orientation: .up)
+                                .resizable()
+                                .frame(width: displayW, height: displayH)
+                                .position(
+                                    x: canvasSize.width / 2 + activePan.width,
+                                    y: canvasSize.height / 2 + activePan.height
                                 )
-
-                                Image(decorative: cgImage, scale: 1.0, orientation: .up)
-                                    .resizable()
-                                    .frame(width: fitted.width, height: fitted.height)
-                                    .position(x: fitted.midX, y: fitted.midY)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        if !appState.isCropToolActive {
-                                            dragStartPan = .zero
-                                            panOffset = .zero
-                                            appState.isZoomedTo100 = true
+                                .frame(width: canvasSize.width, height: canvasSize.height)
+                                .clipped()
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 3)
+                                        .onChanged { value in
+                                            guard effectiveScale > 1.01 else { return }
+                                            let next = CGSize(
+                                                width: dragStartPan.width + value.translation.width,
+                                                height: dragStartPan.height + value.translation.height
+                                            )
+                                            panOffset = clampedPan(next, displaySize: displaySize, canvasSize: canvasSize)
                                         }
+                                        .onEnded { _ in
+                                            guard effectiveScale > 1.01 else { return }
+                                            dragStartPan = panOffset
+                                        }
+                                )
+                                .onTapGesture {
+                                    guard !appState.isCropToolActive else { return }
+                                    if effectiveScale > 1.01 {
+                                        panOffset = .zero
+                                        dragStartPan = .zero
+                                        appState.resetZoom()
+                                    } else {
+                                        appState.toggleFitOr100()
                                     }
-
-                                if appState.isCropToolActive && !appState.showBeforeAfter {
-                                    CropOverlayView(
-                                        crop: Binding(
-                                            get: { photo.settings.crop },
-                                            set: { newCrop in
-                                                var updated = photo.settings
-                                                updated.crop = newCrop
-                                                appState.updateActiveSettings(updated)
-                                            }
-                                        ),
-                                        imagePixelSize: CGSize(width: imgW, height: imgH),
-                                        displayedRect: fitted,
-                                        onEditingChanged: { editing in
-                                            appState.onEditingChanged(editing)
-                                        }
-                                    )
                                 }
+
+                            if appState.isCropToolActive && !appState.showBeforeAfter {
+                                CropOverlayView(
+                                    crop: Binding(
+                                        get: { photo.settings.crop },
+                                        set: { newCrop in
+                                            var updated = photo.settings
+                                            updated.crop = newCrop
+                                            appState.updateActiveSettings(updated)
+                                        }
+                                    ),
+                                    imagePixelSize: CGSize(width: imgW, height: imgH),
+                                    displayedRect: fitted,
+                                    onEditingChanged: { editing in
+                                        appState.onEditingChanged(editing)
+                                    }
+                                )
                             }
                         } else if let error = photo.loadError {
                             VStack(spacing: 8) {
@@ -174,13 +195,35 @@ struct DevelopView: View {
                             .frame(width: canvasSize.width, height: canvasSize.height)
                         }
                     }
+                    .overlay(
+                        CanvasTrackpadMonitor(
+                            appState: appState,
+                            isEnabled: !appState.isCropToolActive,
+                            onMagnify: { magnification, localPt, ended in
+                                handleTrackpadMagnify(
+                                    magnification: magnification,
+                                    at: localPt,
+                                    ended: ended,
+                                    canvasSize: canvasSize
+                                )
+                            },
+                            onScroll: { delta in
+                                handleTrackpadScroll(delta: delta, canvasSize: canvasSize)
+                            },
+                            onSmartMagnify: { localPt in
+                                handleSmartMagnify(at: localPt, canvasSize: canvasSize)
+                            }
+                        )
+                    )
                     .onAppear {
+                        currentCanvasSize = canvasSize
                         appState.canvasPixelSize = CGSize(
                             width: canvasSize.width * scale,
                             height: canvasSize.height * scale
                         )
                     }
                     .onChange(of: canvasSize) { _, newSize in
+                        currentCanvasSize = newSize
                         appState.canvasPixelSize = CGSize(
                             width: newSize.width * scale,
                             height: newSize.height * scale
@@ -275,20 +318,22 @@ struct DevelopView: View {
 
             Spacer()
 
-            // Zoom Fit / 100%
+            // Zoom Fit / 100% / Pinch readout
             Button {
-                appState.isZoomedTo100.toggle()
+                appState.toggleFitOr100()
             } label: {
-                Text(appState.isZoomedTo100 ? "100%" : "Fit")
+                let zoomed = appState.zoomScale > 1.005 && !appState.isCropToolActive
+                Text(zoomLabel)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(appState.isZoomedTo100 ? .white : Color(white: 0.75))
+                    .monospacedDigit()
+                    .foregroundColor(zoomed ? .white : Color(white: 0.75))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(appState.isZoomedTo100 ? Color.accentColor : Color(white: 0.24))
+                    .background(zoomed ? Color.accentColor : Color(white: 0.24))
                     .cornerRadius(4)
             }
             .buttonStyle(.plain)
-            .help("Toggle Fit / 100% (Z)")
+            .help("Toggle Fit / 100% (Z), Pinch to Zoom, Cmd+= / Cmd- / Cmd+0")
 
             // Before / After
             Button {
@@ -412,6 +457,253 @@ struct DevelopView: View {
         let y = (container.height - h) / 2
         return CGRect(x: x, y: y, width: w, height: h)
     }
+
+    private func clampedPan(_ raw: CGSize, displaySize: CGSize, canvasSize: CGSize) -> CGSize {
+        guard raw.width.isFinite, raw.height.isFinite,
+              displaySize.width.isFinite, displaySize.height.isFinite else {
+            return .zero
+        }
+        let maxX = displaySize.width > canvasSize.width
+            ? (displaySize.width - canvasSize.width) / 2 + 24
+            : 0
+        let maxY = displaySize.height > canvasSize.height
+            ? (displaySize.height - canvasSize.height) / 2 + 24
+            : 0
+        return CGSize(
+            width: max(-maxX, min(maxX, raw.width)),
+            height: max(-maxY, min(maxY, raw.height))
+        )
+    }
+
+    private func handleTrackpadMagnify(
+        magnification: CGFloat,
+        at localPt: CGPoint,
+        ended: Bool,
+        canvasSize: CGSize
+    ) {
+        guard magnification.isFinite,
+              let cg = appState.renderedImage,
+              canvasSize.width > 0,
+              canvasSize.height > 0 else { return }
+
+        let oldScale = max(1.0, appState.zoomScale)
+        let rawNewScale = oldScale * max(0.2, 1.0 + magnification)
+        let clampedNewScale = max(1.0, min(8.0, rawNewScale))
+
+        appState.setZoomScaleFromPinch(clampedNewScale, phaseEnded: ended)
+
+        if clampedNewScale <= 1.005 {
+            panOffset = .zero
+            dragStartPan = .zero
+            return
+        }
+
+        let fitted = fittedRect(
+            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+            in: canvasSize,
+            padding: 20
+        )
+        let ratio = clampedNewScale / oldScale
+        let dX = localPt.x - canvasSize.width / 2
+        let dY = localPt.y - canvasSize.height / 2
+        let nextX = dX - (dX - panOffset.width) * ratio
+        let nextY = dY - (dY - panOffset.height) * ratio
+        let nextDispSize = CGSize(width: fitted.width * clampedNewScale, height: fitted.height * clampedNewScale)
+        let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
+        panOffset = clamped
+        dragStartPan = clamped
+    }
+
+    private func handleTrackpadScroll(delta: CGSize, canvasSize: CGSize) {
+        guard appState.zoomScale > 1.01,
+              let cg = appState.renderedImage,
+              canvasSize.width > 0,
+              canvasSize.height > 0 else { return }
+
+        let fitted = fittedRect(
+            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+            in: canvasSize,
+            padding: 20
+        )
+        let scale = max(1.0, appState.zoomScale)
+        let displaySize = CGSize(width: fitted.width * scale, height: fitted.height * scale)
+        let next = CGSize(
+            width: panOffset.width + delta.width,
+            height: panOffset.height + delta.height
+        )
+        let clamped = clampedPan(next, displaySize: displaySize, canvasSize: canvasSize)
+        panOffset = clamped
+        dragStartPan = clamped
+    }
+
+    private func handleSmartMagnify(at localPt: CGPoint, canvasSize: CGSize) {
+        guard !appState.isCropToolActive else { return }
+        if appState.zoomScale > 1.01 || appState.isZoomedTo100 {
+            panOffset = .zero
+            dragStartPan = .zero
+            appState.resetZoom()
+            return
+        }
+
+        let targetScale = appState.computed100PercentZoomScale()
+        if let cg = appState.renderedImage, canvasSize.width > 0, canvasSize.height > 0 {
+            let fitted = fittedRect(
+                imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+                in: canvasSize,
+                padding: 20
+            )
+            let dX = localPt.x - canvasSize.width / 2
+            let dY = localPt.y - canvasSize.height / 2
+            let nextX = dX - dX * targetScale
+            let nextY = dY - dY * targetScale
+            let nextDispSize = CGSize(width: fitted.width * targetScale, height: fitted.height * targetScale)
+            let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
+            panOffset = clamped
+            dragStartPan = clamped
+        }
+        appState.zoomScale = targetScale
+        appState.isZoomedTo100 = true
+    }
+}
+
+// MARK: - Trackpad Pinch / Scroll / Smart-Magnify Monitor
+
+private final class FlippedCanvasOverlayNSView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct CanvasTrackpadMonitor: NSViewRepresentable {
+    @ObservedObject var appState: AppState
+    let isEnabled: Bool
+    let onMagnify: (CGFloat, CGPoint, Bool) -> Void
+    let onScroll: (CGSize) -> Void
+    let onSmartMagnify: (CGPoint) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            appState: appState,
+            isEnabled: isEnabled,
+            onMagnify: onMagnify,
+            onScroll: onScroll,
+            onSmartMagnify: onSmartMagnify
+        )
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = FlippedCanvasOverlayNSView(frame: .zero)
+        context.coordinator.hostView = view
+        context.coordinator.install()
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
+        context.coordinator.appState = appState
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onMagnify = onMagnify
+        context.coordinator.onScroll = onScroll
+        context.coordinator.onSmartMagnify = onSmartMagnify
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.uninstall()
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var hostView: NSView?
+        var appState: AppState
+        var isEnabled: Bool
+        var onMagnify: (CGFloat, CGPoint, Bool) -> Void
+        var onScroll: (CGSize) -> Void
+        var onSmartMagnify: (CGPoint) -> Void
+        nonisolated(unsafe) private var monitor: Any?
+
+        init(
+            appState: AppState,
+            isEnabled: Bool,
+            onMagnify: @escaping (CGFloat, CGPoint, Bool) -> Void,
+            onScroll: @escaping (CGSize) -> Void,
+            onSmartMagnify: @escaping (CGPoint) -> Void
+        ) {
+            self.appState = appState
+            self.isEnabled = isEnabled
+            self.onMagnify = onMagnify
+            self.onScroll = onScroll
+            self.onSmartMagnify = onSmartMagnify
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+
+        func install() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.magnify, .smartMagnify, .scrollWheel]
+            ) { [weak self] event in
+                guard let self else { return event }
+                return self.handle(event) ? nil : event
+            }
+        }
+
+        func uninstall() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private func handle(_ event: NSEvent) -> Bool {
+            guard let view = hostView,
+                  let window = view.window,
+                  event.window === window else {
+                return false
+            }
+            guard isEnabled,
+                  appState.activeModule == .develop,
+                  !appState.isCropToolActive,
+                  !appState.isExportSheetPresented,
+                  !appState.isDeleteConfirmationPresented,
+                  !appState.isWorkspaceSetupPresented else {
+                return false
+            }
+            if let responder = NSApp.keyWindow?.firstResponder, responder is NSText {
+                return false
+            }
+
+            let localPt = view.convert(event.locationInWindow, from: nil)
+            guard view.bounds.contains(localPt) else {
+                return false
+            }
+
+            switch event.type {
+            case .magnify:
+                let ended = (event.phase == .ended || event.phase == .cancelled)
+                onMagnify(event.magnification, localPt, ended)
+                return true
+            case .smartMagnify:
+                onSmartMagnify(localPt)
+                return true
+            case .scrollWheel:
+                guard appState.zoomScale > 1.01 || appState.isZoomedTo100 else {
+                    return false
+                }
+                let factor: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
+                let dx = event.scrollingDeltaX * factor
+                let dy = event.scrollingDeltaY * factor
+                if dx.isFinite && dy.isFinite {
+                    onScroll(CGSize(width: dx, height: dy))
+                }
+                return true
+            default:
+                return false
+            }
+        }
+    }
 }
 
 // MARK: - Left Sidebar (Navigator, Presets, History, Metadata)
@@ -505,20 +797,25 @@ private struct DevelopLeftSidebar: View {
             .cornerRadius(4)
 
             HStack {
+                let isFit = appState.zoomScale <= 1.005 && !appState.isZoomedTo100
                 Button("Fit") {
-                    appState.isZoomedTo100 = false
+                    appState.resetZoom()
                 }
-                .font(.system(size: 10, weight: !appState.isZoomedTo100 ? .bold : .regular))
-                .foregroundColor(!appState.isZoomedTo100 ? .white : Color(white: 0.65))
+                .font(.system(size: 10, weight: isFit ? .bold : .regular))
+                .foregroundColor(isFit ? .white : Color(white: 0.65))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(!appState.isZoomedTo100 ? Color(white: 0.3) : Color.clear)
+                .background(isFit ? Color(white: 0.3) : Color.clear)
                 .cornerRadius(4)
                 .buttonStyle(.plain)
 
                 Button("100%") {
-                    appState.isZoomedTo100 = true
+                    if !appState.isZoomedTo100 && !appState.isCropToolActive {
+                        appState.zoomScale = appState.computed100PercentZoomScale()
+                        appState.isZoomedTo100 = true
+                    }
                 }
+                .disabled(appState.isCropToolActive)
                 .font(.system(size: 10, weight: appState.isZoomedTo100 ? .bold : .regular))
                 .foregroundColor(appState.isZoomedTo100 ? .white : Color(white: 0.65))
                 .padding(.horizontal, 8)
@@ -528,6 +825,13 @@ private struct DevelopLeftSidebar: View {
                 .buttonStyle(.plain)
 
                 Spacer()
+
+                if appState.zoomScale > 1.005 && !appState.isZoomedTo100 {
+                    Text("\(Int((appState.zoomScale * 100).rounded()))%")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(Color(white: 0.7))
+                }
             }
         }
     }

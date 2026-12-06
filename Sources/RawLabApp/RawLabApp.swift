@@ -85,9 +85,42 @@ struct RawLabApp: App {
                 }
                 Divider()
                 Button("Toggle Fit / 100% Zoom") {
-                    appState.isZoomedTo100.toggle()
+                    appState.toggleFitOr100()
                 }
-                .disabled(appState.activeModule != .develop)
+                .disabled(appState.activeModule != .develop || appState.isCropToolActive)
+
+                Button("Zoom In") {
+                    guard !(NSApp.currentEvent?.type == .keyDown &&
+                            (NSApp.keyWindow?.firstResponder is NSText ||
+                             appState.isExportSheetPresented ||
+                             appState.isDeleteConfirmationPresented ||
+                             appState.isWorkspaceSetupPresented)) else { return }
+                    appState.zoomIn()
+                }
+                .keyboardShortcut("=", modifiers: [.command])
+                .disabled(appState.activeModule != .develop || appState.isCropToolActive)
+
+                Button("Zoom Out") {
+                    guard !(NSApp.currentEvent?.type == .keyDown &&
+                            (NSApp.keyWindow?.firstResponder is NSText ||
+                             appState.isExportSheetPresented ||
+                             appState.isDeleteConfirmationPresented ||
+                             appState.isWorkspaceSetupPresented)) else { return }
+                    appState.zoomOut()
+                }
+                .keyboardShortcut("-", modifiers: [.command])
+                .disabled(appState.activeModule != .develop || appState.isCropToolActive)
+
+                Button("Zoom to Fit") {
+                    guard !(NSApp.currentEvent?.type == .keyDown &&
+                            (NSApp.keyWindow?.firstResponder is NSText ||
+                             appState.isExportSheetPresented ||
+                             appState.isDeleteConfirmationPresented ||
+                             appState.isWorkspaceSetupPresented)) else { return }
+                    appState.resetZoom()
+                }
+                .keyboardShortcut("0", modifiers: [.command])
+                .disabled(appState.activeModule != .develop || appState.isCropToolActive)
                 Button("Toggle Before / After") {
                     appState.showBeforeAfter.toggle()
                 }
