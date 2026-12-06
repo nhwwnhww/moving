@@ -5,7 +5,14 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "RawLab", targets: ["RawLabApp"])],
     targets: [
-        .target(name: "RawCore", path: "Sources/RawCore"),
+        .systemLibrary(name: "CLibRaw", path: "Sources/CLibRaw"),
+        .target(
+            name: "RawCore",
+            dependencies: ["CLibRaw"],
+            path: "Sources/RawCore",
+            cSettings: [.unsafeFlags(["-I/opt/homebrew/opt/libraw/include"])],
+            linkerSettings: [.unsafeFlags(["-L/opt/homebrew/opt/libraw/lib", "-lraw_r", "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/libraw/lib"])]
+        ),
         .target(name: "EditEngine", dependencies: ["RawCore"], path: "Sources/EditEngine"),
         .target(name: "DevelopPanels", dependencies: ["EditEngine", "RawCore"], path: "Sources/DevelopPanels"),
         .executableTarget(name: "RawLabApp", dependencies: ["RawCore", "EditEngine", "DevelopPanels"], path: "Sources/RawLabApp"),

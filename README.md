@@ -6,7 +6,8 @@ RawLab is a native macOS (14+) Lightroom-style RAW photo editor MVP written in S
 
 - macOS 14.0+ (Sonoma or newer)
 - Swift 6 toolchain (Xcode 16+ or Command Line Tools)
-- Zero third-party dependencies (uses SwiftUI, AppKit, CoreImage, ImageIO, Metal, UniformTypeIdentifiers)
+- [LibRaw](https://www.libraw.org/) (`brew install libraw`) for extended 16-bit native `.CR3` decoding (e.g. Canon EOS R6 V)
+- Zero Swift third-party packages (uses SwiftUI, AppKit, CoreImage, ImageIO, Metal, UniformTypeIdentifiers, plus system `libraw_r`)
 
 ## Build & Run
 
