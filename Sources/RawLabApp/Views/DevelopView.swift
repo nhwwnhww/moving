@@ -46,6 +46,12 @@ struct DevelopView: View {
                         onMasksMutated: { label in
                             appState.commitMaskDiscreteChange(label: label)
                         },
+                        availableLensProfiles: appState.lensProfiles,
+                        activeLensProfileSummary: appState.activeLensProfileSummary(for: photo),
+                        supportsBuiltInRAWProfile: photo.source?.usesAppleCIRAW ?? false,
+                        onImportLensProfile: {
+                            appState.importLensProfileViaPanel()
+                        },
                         onEditingChanged: { editing in
                             appState.onEditingChanged(editing)
                         }

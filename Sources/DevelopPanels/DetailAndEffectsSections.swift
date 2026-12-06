@@ -61,11 +61,19 @@ struct DetailSection: View {
 struct OpticsAndEffectsSection: View {
     @Binding var settings: EditSettings
     @Binding var isExpanded: Bool
+    var availableLensProfiles: [LensProfile] = []
+    var activeLensProfileSummary: String = "Auto"
+    var supportsBuiltInRAWProfile: Bool = false
+    var onImportLensProfile: (() -> Void)? = nil
     let onEditingChanged: (Bool) -> Void
 
     private var isModified: Bool {
         let d = EditSettings.default
         return settings.lensCorrection != d.lensCorrection ||
+            settings.lensProfileID != d.lensProfileID ||
+            settings.removeChromaticAberration != d.removeChromaticAberration ||
+            settings.lensDistortionAmount != d.lensDistortionAmount ||
+            settings.lensVignettingAmount != d.lensVignettingAmount ||
             settings.vignetteAmount != d.vignetteAmount ||
             settings.grainAmount != d.grainAmount
     }
@@ -79,6 +87,10 @@ struct OpticsAndEffectsSection: View {
                 onEditingChanged(true)
                 let d = EditSettings.default
                 settings.lensCorrection = d.lensCorrection
+                settings.lensProfileID = d.lensProfileID
+                settings.removeChromaticAberration = d.removeChromaticAberration
+                settings.lensDistortionAmount = d.lensDistortionAmount
+                settings.lensVignettingAmount = d.lensVignettingAmount
                 settings.vignetteAmount = d.vignetteAmount
                 settings.grainAmount = d.grainAmount
                 onEditingChanged(false)
@@ -100,6 +112,148 @@ struct OpticsAndEffectsSection: View {
                 .toggleStyle(.checkbox)
                 Spacer()
             }
+
+            if settings.lensCorrection {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("Profile")
+                            .font(DevelopTheme.labelFont)
+                            .foregroundStyle(DevelopTheme.labelSecondary)
+
+                        Spacer(minLength: 4)
+
+                        Menu {
+                            Button {
+                                onEditingChanged(true)
+                                settings.lensProfileID = nil
+                                onEditingChanged(false)
+                            } label: {
+                                if settings.lensProfileID == nil {
+                                    Label("Auto", systemImage: "checkmark")
+                                } else {
+                                    Text("Auto")
+                                }
+                            }
+
+                            if supportsBuiltInRAWProfile {
+                                Button {
+                                    onEditingChanged(true)
+                                    settings.lensProfileID = LensProfileManager.builtInRAWProfileID
+                                    onEditingChanged(false)
+                                } label: {
+                                    if settings.lensProfileID == LensProfileManager.builtInRAWProfileID {
+                                        Label("Built-in RAW Profile", systemImage: "checkmark")
+                                    } else {
+                                        Text("Built-in RAW Profile")
+                                    }
+                                }
+                            }
+
+                            Button {
+                                onEditingChanged(true)
+                                settings.lensProfileID = LensProfileManager.disabledProfileID
+                                onEditingChanged(false)
+                            } label: {
+                                if settings.lensProfileID == LensProfileManager.disabledProfileID {
+                                    Label("None", systemImage: "checkmark")
+                                } else {
+                                    Text("None")
+                                }
+                            }
+
+                            if !availableLensProfiles.isEmpty {
+                                Divider()
+                                ForEach(availableLensProfiles) { profile in
+                                    Button {
+                                        onEditingChanged(true)
+                                        settings.lensProfileID = profile.id
+                                        onEditingChanged(false)
+                                    } label: {
+                                        let label = "\(profile.displayName) (\(profile.source.badgeLabel))"
+                                        if settings.lensProfileID == profile.id {
+                                            Label(label, systemImage: "checkmark")
+                                        } else {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let onImportLensProfile {
+                                Divider()
+                                Button {
+                                    onImportLensProfile()
+                                } label: {
+                                    Label("Import .lcp Profile…", systemImage: "folder.badge.plus")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(activeLensProfileSummary)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(DevelopTheme.labelPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8.5))
+                                    .foregroundStyle(DevelopTheme.labelMuted)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(DevelopTheme.wellBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(DevelopTheme.border, lineWidth: 0.75)
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .frame(maxWidth: 195, alignment: .trailing)
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { settings.removeChromaticAberration },
+                        set: { newVal in
+                            onEditingChanged(true)
+                            settings.removeChromaticAberration = newVal
+                            onEditingChanged(false)
+                        }
+                    )) {
+                        Text("Remove Chromatic Aberration")
+                            .font(DevelopTheme.labelFont)
+                            .foregroundStyle(DevelopTheme.labelPrimary)
+                    }
+                    .toggleStyle(.checkbox)
+
+                    ParameterSlider(
+                        title: "Distortion",
+                        value: $settings.lensDistortionAmount,
+                        range: 0...200,
+                        defaultValue: EditSettings.default.lensDistortionAmount,
+                        step: 1,
+                        decimals: 0,
+                        unitSuffix: "%",
+                        onEditingChanged: onEditingChanged
+                    )
+
+                    ParameterSlider(
+                        title: "Vignetting",
+                        value: $settings.lensVignettingAmount,
+                        range: 0...200,
+                        defaultValue: EditSettings.default.lensVignettingAmount,
+                        step: 1,
+                        decimals: 0,
+                        unitSuffix: "%",
+                        onEditingChanged: onEditingChanged
+                    )
+                }
+                .padding(.leading, 8)
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 1)
+                .padding(.vertical, 3)
 
             ParameterSlider(
                 title: "Vignette",

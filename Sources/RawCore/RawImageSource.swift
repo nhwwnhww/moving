@@ -31,6 +31,10 @@ public final class RawImageSource: @unchecked Sendable {
         CGSize(width: metadata.pixelWidth, height: metadata.pixelHeight)
     }
 
+    public var usesAppleCIRAW: Bool {
+        backend == .appleCIRAW
+    }
+
     public init(url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw RawDecodeError.fileNotFound

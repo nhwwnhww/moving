@@ -16,6 +16,10 @@ public struct DevelopPanel: View {
     private let isGeneratingMask: Bool
     private let onCreateMask: ((MaskKind) -> Void)?
     private let onMasksMutated: ((String) -> Void)?
+    private let availableLensProfiles: [LensProfile]
+    private let activeLensProfileSummary: String
+    private let supportsBuiltInRAWProfile: Bool
+    private let onImportLensProfile: (() -> Void)?
     private let onEditingChanged: (Bool) -> Void
 
     @State private var expandHistogram = true
@@ -41,6 +45,10 @@ public struct DevelopPanel: View {
         isGeneratingMask: Bool = false,
         onCreateMask: ((MaskKind) -> Void)? = nil,
         onMasksMutated: ((String) -> Void)? = nil,
+        availableLensProfiles: [LensProfile] = [],
+        activeLensProfileSummary: String = "Auto",
+        supportsBuiltInRAWProfile: Bool = false,
+        onImportLensProfile: (() -> Void)? = nil,
         onEditingChanged: @escaping (Bool) -> Void
     ) {
         self._settings = settings
@@ -57,6 +65,10 @@ public struct DevelopPanel: View {
         self.isGeneratingMask = isGeneratingMask
         self.onCreateMask = onCreateMask
         self.onMasksMutated = onMasksMutated
+        self.availableLensProfiles = availableLensProfiles
+        self.activeLensProfileSummary = activeLensProfileSummary
+        self.supportsBuiltInRAWProfile = supportsBuiltInRAWProfile
+        self.onImportLensProfile = onImportLensProfile
         self.onEditingChanged = onEditingChanged
     }
 
@@ -120,6 +132,10 @@ public struct DevelopPanel: View {
                         OpticsAndEffectsSection(
                             settings: $settings,
                             isExpanded: $expandOptics,
+                            availableLensProfiles: availableLensProfiles,
+                            activeLensProfileSummary: activeLensProfileSummary,
+                            supportsBuiltInRAWProfile: supportsBuiltInRAWProfile,
+                            onImportLensProfile: onImportLensProfile,
                             onEditingChanged: onEditingChanged
                         )
 

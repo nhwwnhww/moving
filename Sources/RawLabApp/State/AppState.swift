@@ -150,6 +150,7 @@ final class AppState: ObservableObject {
         }
     }
     @Published var isGeneratingMask: Bool = false
+    @Published var lensProfiles: [LensProfile] = []
 
     @Published var copiedSettings: EditSettings?
     @Published var isExportSheetPresented: Bool = false
@@ -294,6 +295,7 @@ final class AppState: ObservableObject {
                 let standardized = url.standardizedFileURL
                 self.workspaceDirectory = standardized
                 SidecarStore.storageDirectory = standardized
+                reloadLensProfiles(from: standardized)
                 loadCatalog(from: standardized)
                 return
             }
@@ -302,6 +304,7 @@ final class AppState: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.workspaceDefaultsKey)
         UserDefaults.standard.removeObject(forKey: Self.workspaceBookmarkDefaultsKey)
         SidecarStore.storageDirectory = nil
+        reloadLensProfiles(from: nil)
     }
 
     deinit {
@@ -528,6 +531,7 @@ final class AppState: ObservableObject {
 
         SidecarStore.storageDirectory = standardized
         workspaceDirectory = standardized
+        reloadLensProfiles(from: standardized)
         UserDefaults.standard.set(standardized.path, forKey: Self.workspaceDefaultsKey)
         if let bookmark = CatalogStore.createBookmark(for: standardized) {
             UserDefaults.standard.set(bookmark, forKey: Self.workspaceBookmarkDefaultsKey)
@@ -1132,6 +1136,72 @@ final class AppState: ObservableObject {
                 renderedImageSize = .zero
             }
             scheduleRender(immediatePreview: true)
+        }
+    }
+
+    // MARK: - Lens Profiles
+
+    func reloadLensProfiles(from directory: URL?) {
+        LensProfileManager.shared.reload(from: directory)
+        lensProfiles = LensProfileManager.shared.allProfiles
+    }
+
+    func activeLensProfileSummary(for photo: PhotoItem) -> String {
+        guard photo.settings.lensCorrection else { return "Disabled" }
+        let supportsBuiltInRAW = (photo.source?.mode == .nativeRAW) && (photo.source?.usesAppleCIRAW == true)
+        guard let match = LensProfileManager.shared.resolveMatch(
+            for: photo.metadata,
+            preferredProfileID: photo.settings.lensProfileID,
+            supportsBuiltInRAW: supportsBuiltInRAW,
+            usingCustomProfiles: lensProfiles
+        ) else {
+            return photo.settings.lensProfileID == LensProfileManager.disabledProfileID
+                ? "None"
+                : "No Matching Profile"
+        }
+
+        if match.profile.source == .builtInRAW {
+            return "Built-in RAW Profile"
+        }
+        let prefix = match.isAutoMatched ? "Auto: " : ""
+        return "\(prefix)\(match.profile.displayName) (\(match.profile.source.badgeLabel))"
+    }
+
+    func importLensProfileViaPanel() {
+        guard let dir = workspaceDirectory, hasValidWorkspaceDirectory else {
+            showToast("Please select a RawLab Data folder first")
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = "Import Adobe .lcp or Lensfun XML Profiles"
+        panel.prompt = "Import"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        var allowed: [UTType] = [.xml, .folder]
+        if let lcpType = UTType(filenameExtension: "lcp") {
+            allowed.insert(lcpType, at: 0)
+        }
+        panel.allowedContentTypes = allowed
+
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+
+        do {
+            let count = try LensProfileManager.shared.importProfiles(from: panel.urls, into: dir)
+            lensProfiles = LensProfileManager.shared.allProfiles
+            if count > 0 {
+                clearAllLRUCaches()
+                fullQualityRenderedKey = nil
+                if activeModule == .develop {
+                    scheduleRender(immediatePreview: true)
+                }
+                showToast("Imported \(count) lens profile file\(count == 1 ? "" : "s")")
+            } else {
+                showToast("No valid .lcp or Lensfun XML profiles found")
+            }
+        } catch {
+            showToast("Failed to import profile: \(error.localizedDescription)")
         }
     }
 

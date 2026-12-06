@@ -59,6 +59,19 @@ public final class EditPipeline: @unchecked Sendable {
             image = applyNonNativeWBAndExposure(image, settings: settings)
         }
 
+        // Optical Lens Correction (distortion, vignetting, chromatic aberration) before tone & local masks
+        if settings.lensCorrection,
+           let lensMatch = resolvedLensMatch(for: settings),
+           lensMatch.profile.source != .builtInRAW {
+            image = LensCorrectionProcessor.apply(
+                to: image,
+                parameters: lensMatch.parameters,
+                distortionAmount: settings.lensDistortionAmount,
+                vignettingAmount: settings.lensVignettingAmount,
+                removeChromaticAberration: settings.removeChromaticAberration
+            )
+        }
+
         // Highlights / Shadows
         image = applyHighlightsAndShadows(image, settings: settings)
 
@@ -114,9 +127,19 @@ public final class EditPipeline: @unchecked Sendable {
             opts.luminanceNoiseReduction = settings.luminanceNoiseReduction / 100.0
             opts.colorNoiseReduction = settings.colorNoiseReduction / 100.0
             opts.sharpness = settings.sharpening / 150.0
-            opts.lensCorrection = settings.lensCorrection
+            let match = resolvedLensMatch(for: settings)
+            opts.lensCorrection = settings.lensCorrection && (match?.profile.source == .builtInRAW)
         }
         return opts
+    }
+
+    private func resolvedLensMatch(for settings: EditSettings) -> ResolvedLensProfileMatch? {
+        guard settings.lensCorrection else { return nil }
+        return LensProfileManager.shared.resolveMatch(
+            for: source.metadata,
+            preferredProfileID: settings.lensProfileID,
+            supportsBuiltInRAW: source.mode == .nativeRAW && source.usesAppleCIRAW
+        )
     }
 
     private func decodedImage(for options: RawDecodeOptions, quality: RenderQuality) throws -> CIImage {

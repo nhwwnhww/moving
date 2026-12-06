@@ -155,6 +155,10 @@ public struct EditSettings: Codable, Equatable, Sendable {
     public var luminanceNoiseReduction: Double = 0.0
     public var colorNoiseReduction: Double = 25.0
     public var lensCorrection: Bool = true
+    public var lensProfileID: String? = nil
+    public var removeChromaticAberration: Bool = true
+    public var lensDistortionAmount: Double = 100.0
+    public var lensVignettingAmount: Double = 100.0
     public var vignetteAmount: Double = 0.0
     public var grainAmount: Double = 0.0
     public var crop: CropSettings = .none
@@ -175,6 +179,7 @@ public struct EditSettings: Codable, Equatable, Sendable {
         case texture, clarity, dehaze, vibrance, saturation
         case toneCurve, hsl
         case sharpening, luminanceNoiseReduction, colorNoiseReduction, lensCorrection
+        case lensProfileID, removeChromaticAberration, lensDistortionAmount, lensVignettingAmount
         case vignetteAmount, grainAmount
         case crop
         case masks
@@ -202,6 +207,10 @@ public struct EditSettings: Codable, Equatable, Sendable {
         self.luminanceNoiseReduction = try c.decodeIfPresent(Double.self, forKey: .luminanceNoiseReduction) ?? 0.0
         self.colorNoiseReduction = try c.decodeIfPresent(Double.self, forKey: .colorNoiseReduction) ?? 25.0
         self.lensCorrection = try c.decodeIfPresent(Bool.self, forKey: .lensCorrection) ?? true
+        self.lensProfileID = try c.decodeIfPresent(String.self, forKey: .lensProfileID)
+        self.removeChromaticAberration = try c.decodeIfPresent(Bool.self, forKey: .removeChromaticAberration) ?? true
+        self.lensDistortionAmount = try c.decodeIfPresent(Double.self, forKey: .lensDistortionAmount) ?? 100.0
+        self.lensVignettingAmount = try c.decodeIfPresent(Double.self, forKey: .lensVignettingAmount) ?? 100.0
         self.vignetteAmount = try c.decodeIfPresent(Double.self, forKey: .vignetteAmount) ?? 0.0
         self.grainAmount = try c.decodeIfPresent(Double.self, forKey: .grainAmount) ?? 0.0
         self.crop = try c.decodeIfPresent(CropSettings.self, forKey: .crop) ?? .none

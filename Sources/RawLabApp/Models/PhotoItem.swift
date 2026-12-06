@@ -236,6 +236,18 @@ extension EditSettings {
         if old.lensCorrection != new.lensCorrection {
             changes.append("Lens Correction")
         }
+        if old.lensProfileID != new.lensProfileID {
+            changes.append("Lens Profile")
+        }
+        if old.removeChromaticAberration != new.removeChromaticAberration {
+            changes.append("Chromatic Aberration")
+        }
+        if old.lensDistortionAmount != new.lensDistortionAmount {
+            changes.append(String(format: "Lens Distortion %.0f%%", new.lensDistortionAmount))
+        }
+        if old.lensVignettingAmount != new.lensVignettingAmount {
+            changes.append(String(format: "Lens Vignetting %.0f%%", new.lensVignettingAmount))
+        }
         if old.vignetteAmount != new.vignetteAmount {
             changes.append(String(format: "Vignette %+.0f", new.vignetteAmount))
         }
