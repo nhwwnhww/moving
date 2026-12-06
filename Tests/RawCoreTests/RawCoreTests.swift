@@ -515,6 +515,31 @@ final class RawCoreTests: XCTestCase {
             XCTAssertEqual(blackInfo.finalCBlack, [0, 0, 0, 0])
         }
 
+        // Measure 5 consecutive simulated slider ticks at 1024px preview size including CIContext.createCGImage
+        let previewScale = min(1.0, 1024.0 / max(source.nativeSize.width, source.nativeSize.height))
+        var dragOpts = RawDecodeOptions()
+        dragOpts.scaleFactor = previewScale
+        dragOpts.draft = true
+        dragOpts.luminanceNoiseReduction = 0.25
+        dragOpts.sharpness = 0.27
+        let warmupCI = try source.makeImage(options: dragOpts)
+        _ = try XCTUnwrap(ctx.createCGImage(warmupCI, from: warmupCI.extent, format: .RGBA8, colorSpace: srgb))
+
+        let dragStart = CFAbsoluteTimeGetCurrent()
+        let baseTemp = source.asShotTemperature ?? 5500.0
+        let baseTint = source.asShotTint ?? 0.0
+        for tick in 1...5 {
+            dragOpts.temperature = baseTemp + Double(tick * 250)
+            dragOpts.tint = baseTint + Double(tick * 3)
+            dragOpts.exposure = Double(tick) * 0.15
+            let tickCI = try source.makeImage(options: dragOpts)
+            let tickCG = try XCTUnwrap(ctx.createCGImage(tickCI, from: tickCI.extent, format: .RGBA8, colorSpace: srgb))
+            XCTAssertGreaterThan(tickCG.width, 0)
+        }
+        let avgMsPerFrame = ((CFAbsoluteTimeGetCurrent() - dragStart) / 5.0) * 1000.0
+        print("Simulated 5-tick slider drag (1024px preview + CIContext.createCGImage): \(String(format: "%.2f", avgMsPerFrame)) ms/frame")
+        XCTAssertLessThan(avgMsPerFrame, 80.0, "Interactive 1024px slider preview should render < 80 ms/frame")
+
         // Full-res decode extent matches nativeSize
         let t2 = CFAbsoluteTimeGetCurrent()
         let fullCI = try source.makeImage(options: RawDecodeOptions())

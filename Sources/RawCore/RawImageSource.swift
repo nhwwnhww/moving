@@ -25,6 +25,7 @@ public final class RawImageSource: @unchecked Sendable {
     private let libRawCacheLock = NSLock()
     private var cachedHalfLibRawImage: CIImage?
     private var cachedFullLibRawImage: CIImage?
+    private var cachedLibRawScaledPreview: (halfSize: Bool, targetWidth: Int, image: CIImage)?
 
     public var nativeSize: CGSize {
         CGSize(width: metadata.pixelWidth, height: metadata.pixelHeight)
@@ -325,14 +326,7 @@ public final class RawImageSource: @unchecked Sendable {
             return Self.normalizedOrigin(output)
 
         case .libRaw:
-            var image = try cachedOrDecodeLibRaw(halfSize: clampedScale <= 0.5)
-
-            let targetWidth = max(1.0, nativeSize.width * clampedScale)
-            let currentWidth = max(1.0, image.extent.width)
-            let relativeScale = targetWidth / currentWidth
-            if abs(relativeScale - 1.0) > 0.002 {
-                image = Self.scaled(image, by: relativeScale)
-            }
+            var image = try cachedOrDecodeLibRawScaled(scaleFactor: clampedScale)
 
             if options.temperature != nil || options.tint != nil {
                 let baseTemp = asShotTemperature ?? 5500.0
@@ -357,7 +351,8 @@ public final class RawImageSource: @unchecked Sendable {
 
             image = Self.applyCanonStandardFilmicCurve(image)
 
-            if let lumNR = options.luminanceNoiseReduction, lumNR > 0.001,
+            if !options.draft,
+               let lumNR = options.luminanceNoiseReduction, lumNR > 0.001,
                let nr = CIFilter(name: "CINoiseReduction") {
                 nr.setValue(image, forKey: kCIInputImageKey)
                 nr.setValue(min(0.08, max(0.0, lumNR) * 0.04), forKey: "inputNoiseLevel")
@@ -476,6 +471,39 @@ public final class RawImageSource: @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    private func cachedOrDecodeLibRawScaled(scaleFactor: Double) throws -> CIImage {
+        let useHalfSize = scaleFactor <= 0.5
+        let targetWidthFloat = max(1.0, nativeSize.width * scaleFactor)
+        let targetWidthKey = Int(targetWidthFloat.rounded())
+
+        libRawCacheLock.lock()
+        if let cached = cachedLibRawScaledPreview,
+           cached.halfSize == useHalfSize,
+           cached.targetWidth == targetWidthKey {
+            libRawCacheLock.unlock()
+            return cached.image
+        }
+        libRawCacheLock.unlock()
+
+        let baseImage = try cachedOrDecodeLibRaw(halfSize: useHalfSize)
+        let currentWidth = max(1.0, baseImage.extent.width)
+        let relativeScale = targetWidthFloat / currentWidth
+        let scaledImage = abs(relativeScale - 1.0) > 0.002
+            ? Self.scaled(baseImage, by: relativeScale)
+            : baseImage
+        let intermediate = scaledImage.insertingIntermediate(cache: true)
+
+        libRawCacheLock.lock()
+        defer { libRawCacheLock.unlock() }
+        if let existing = cachedLibRawScaledPreview,
+           existing.halfSize == useHalfSize,
+           existing.targetWidth == targetWidthKey {
+            return existing.image
+        }
+        cachedLibRawScaledPreview = (useHalfSize, targetWidthKey, intermediate)
+        return intermediate
+    }
 
     private func cachedOrDecodeLibRaw(halfSize: Bool) throws -> CIImage {
         libRawCacheLock.lock()
