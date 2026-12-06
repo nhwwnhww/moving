@@ -1,6 +1,7 @@
 import Foundation
 import CoreImage
 import CoreGraphics
+import ImageIO
 
 public final class RawImageSource: @unchecked Sendable {
     public let url: URL
@@ -9,24 +10,357 @@ public final class RawImageSource: @unchecked Sendable {
     public let asShotTemperature: Double?
     public let asShotTint: Double?
 
+    private let embeddedJPEGData: Data?
+
     public var nativeSize: CGSize {
         CGSize(width: metadata.pixelWidth, height: metadata.pixelHeight)
     }
 
     public init(url: URL) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw RawDecodeError.fileNotFound
+        }
+        guard SupportedFormats.isSupported(url) else {
+            throw RawDecodeError.unsupportedFormat(url.pathExtension)
+        }
+
         self.url = url
-        self.metadata = PhotoMetadata()
+        let ext = url.pathExtension.lowercased()
+        var extractedMeta = MetadataExtractor.extract(fromURL: url) ?? PhotoMetadata()
+
+        if SupportedFormats.rawExtensions.contains(ext) {
+            if let rawFilter = CIRAWFilter(imageURL: url),
+               let output = rawFilter.outputImage,
+               !output.extent.isEmpty,
+               output.extent.width.isFinite,
+               output.extent.height.isFinite {
+                self.mode = .nativeRAW
+                self.asShotTemperature = Double(rawFilter.neutralTemperature)
+                self.asShotTint = Double(rawFilter.neutralTint)
+                self.embeddedJPEGData = nil
+                if output.extent.width > 0 && output.extent.height > 0 {
+                    extractedMeta.pixelWidth = Int(output.extent.width.rounded())
+                    extractedMeta.pixelHeight = Int(output.extent.height.rounded())
+                }
+                self.metadata = extractedMeta
+                return
+            }
+
+            // Fallback for RAW formats not supported by CIRAWFilter (e.g. newer CR3/CR2)
+            if ext == "cr3" {
+                let jpegData = try CR3Container.extractLargestJPEG(from: url)
+                guard let jpegSource = CGImageSourceCreateWithData(jpegData as CFData, nil),
+                      CGImageSourceGetCount(jpegSource) > 0 else {
+                    throw RawDecodeError.decodeFailed("Embedded CR3 preview could not be decoded")
+                }
+                if let jpegMeta = MetadataExtractor.extract(fromSource: jpegSource) {
+                    var merged = extractedMeta.mergingMissing(from: jpegMeta)
+                    if jpegMeta.pixelWidth > 0 && jpegMeta.pixelHeight > 0 {
+                        merged.pixelWidth = jpegMeta.pixelWidth
+                        merged.pixelHeight = jpegMeta.pixelHeight
+                    }
+                    extractedMeta = merged
+                }
+                guard extractedMeta.pixelWidth > 0 && extractedMeta.pixelHeight > 0 else {
+                    throw RawDecodeError.decodeFailed("Embedded CR3 preview has invalid dimensions")
+                }
+                self.mode = .embeddedPreview
+                self.asShotTemperature = nil
+                self.asShotTint = nil
+                self.embeddedJPEGData = jpegData
+                self.metadata = extractedMeta
+                return
+            }
+
+            if let cgSource = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let previewImage = Self.createThumbnail(from: cgSource, maxPixelSize: nil),
+               previewImage.width > 0 && previewImage.height > 0 {
+                if extractedMeta.pixelWidth == 0 || extractedMeta.pixelHeight == 0 {
+                    extractedMeta.pixelWidth = previewImage.width
+                    extractedMeta.pixelHeight = previewImage.height
+                }
+                self.mode = .embeddedPreview
+                self.asShotTemperature = nil
+                self.asShotTint = nil
+                self.embeddedJPEGData = nil
+                self.metadata = extractedMeta
+                return
+            }
+
+            throw RawDecodeError.decodeFailed("Camera RAW format '\(ext)' is not supported by macOS RAW engine and has no embedded preview")
+        }
+
+        // Standard bitmap formats (jpg, jpeg, heic, tif, tiff, png)
+        guard let cgSource = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(cgSource) > 0 else {
+            throw RawDecodeError.decodeFailed("Unable to open image file")
+        }
+        if let sourceMeta = MetadataExtractor.extract(fromSource: cgSource) {
+            extractedMeta = extractedMeta.mergingMissing(from: sourceMeta)
+        }
+        guard extractedMeta.pixelWidth > 0 && extractedMeta.pixelHeight > 0 else {
+            throw RawDecodeError.decodeFailed("Image has invalid dimensions")
+        }
+
         self.mode = .bitmap
         self.asShotTemperature = nil
         self.asShotTint = nil
+        self.embeddedJPEGData = nil
+        self.metadata = extractedMeta
     }
 
-    /// Upright, scene-referred (linear working space) image. Thread-safe. In non-native modes, WB/NR/sharpness fields are ignored (EditEngine handles them).
+    /// Upright, scene-referred (linear working space) image. Thread-safe.
+    /// In non-native modes, WB/NR/sharpness fields are ignored (EditEngine handles them).
     public func makeImage(options: RawDecodeOptions) throws -> CIImage {
-        throw RawDecodeError.decodeFailed("Not implemented yet")
+        let clampedScale = max(0.01, min(1.0, options.scaleFactor))
+
+        switch mode {
+        case .nativeRAW:
+            guard let filter = CIRAWFilter(imageURL: url) else {
+                throw RawDecodeError.decodeFailed("CIRAWFilter failed to initialize")
+            }
+            if let temp = options.temperature {
+                filter.neutralTemperature = Float(temp)
+            }
+            if let tint = options.tint {
+                filter.neutralTint = Float(tint)
+            }
+            filter.exposure = Float(options.exposure)
+            if let lumNR = options.luminanceNoiseReduction {
+                filter.luminanceNoiseReductionAmount = Float(max(0.0, min(1.0, lumNR)))
+            }
+            if let colorNR = options.colorNoiseReduction {
+                filter.colorNoiseReductionAmount = Float(max(0.0, min(1.0, colorNR)))
+            }
+            if let sharp = options.sharpness {
+                filter.sharpnessAmount = Float(max(0.0, min(1.0, sharp)))
+            }
+            filter.isLensCorrectionEnabled = options.lensCorrection
+            filter.scaleFactor = Float(clampedScale)
+            filter.isDraftModeEnabled = options.draft
+
+            guard let output = filter.outputImage else {
+                throw RawDecodeError.decodeFailed("CIRAWFilter returned nil outputImage")
+            }
+            return Self.normalizedOrigin(output)
+
+        case .embeddedPreview:
+            var image: CIImage
+            if let jpegData = embeddedJPEGData {
+                guard let decoded = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) else {
+                    throw RawDecodeError.decodeFailed("Failed to create CIImage from embedded preview")
+                }
+                image = decoded
+            } else if let cgImage = embeddedPreview(maxPixelSize: nil) {
+                image = CIImage(cgImage: cgImage)
+            } else {
+                throw RawDecodeError.decodeFailed("No embedded preview available")
+            }
+
+            image = Self.normalizedOrigin(image)
+            if clampedScale < 1.0 {
+                image = Self.scaled(image, by: clampedScale)
+            }
+            if options.exposure != 0 {
+                image = Self.exposureAdjusted(image, ev: options.exposure)
+            }
+            return image
+
+        case .bitmap:
+            guard var image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
+                throw RawDecodeError.decodeFailed("Failed to create CIImage from bitmap file")
+            }
+            image = Self.normalizedOrigin(image)
+            if clampedScale < 1.0 {
+                image = Self.scaled(image, by: clampedScale)
+            }
+            if options.exposure != 0 {
+                image = Self.exposureAdjusted(image, ev: options.exposure)
+            }
+            return image
+        }
     }
 
     public func embeddedPreview(maxPixelSize: Int?) -> CGImage? {
-        nil
+        if let jpegData = embeddedJPEGData,
+           let source = CGImageSourceCreateWithData(jpegData as CFData, nil) {
+            return Self.createThumbnail(from: source, maxPixelSize: maxPixelSize)
+        }
+
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let image = Self.createThumbnail(from: source, maxPixelSize: maxPixelSize) {
+            return image
+        }
+
+        if url.pathExtension.lowercased() == "cr3",
+           let jpegData = try? CR3Container.extractLargestJPEG(from: url),
+           let source = CGImageSourceCreateWithData(jpegData as CFData, nil) {
+            return Self.createThumbnail(from: source, maxPixelSize: maxPixelSize)
+        }
+
+        return nil
+    }
+
+    // MARK: - Helpers
+
+    private static func createThumbnail(from source: CGImageSource, maxPixelSize: Int?) -> CGImage? {
+        if let maxPx = maxPixelSize, maxPx > 0 {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPx,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return thumb
+            }
+            let fallbackOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPx,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary)
+        }
+
+        // Full-size upright preview
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let maxDim = max(width, height)
+        if maxDim > 0 {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            if let upright = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return upright
+            }
+        }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    private static func normalizedOrigin(_ image: CIImage) -> CIImage {
+        let origin = image.extent.origin
+        if origin.x == 0 && origin.y == 0 {
+            return image
+        }
+        return image.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
+    }
+
+    private static func scaled(_ image: CIImage, by factor: Double) -> CIImage {
+        guard let filter = CIFilter(name: "CILanczosScaleTransform") else {
+            return normalizedOrigin(image.transformed(by: CGAffineTransform(scaleX: factor, y: factor)))
+        }
+        filter.setValue(image, forKey: kCIInputImageKey)
+        filter.setValue(factor, forKey: kCIInputScaleKey)
+        filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
+        guard let output = filter.outputImage else {
+            return normalizedOrigin(image.transformed(by: CGAffineTransform(scaleX: factor, y: factor)))
+        }
+        return normalizedOrigin(output)
+    }
+
+    private static func exposureAdjusted(_ image: CIImage, ev: Double) -> CIImage {
+        guard let filter = CIFilter(name: "CIExposureAdjust") else {
+            return image
+        }
+        filter.setValue(image, forKey: kCIInputImageKey)
+        filter.setValue(ev, forKey: kCIInputEVKey)
+        return filter.outputImage ?? image
+    }
+}
+
+// MARK: - Metadata Extraction
+
+enum MetadataExtractor {
+    private static let dateLock = NSLock()
+    private static let exifDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return fmt
+    }()
+
+    static func extract(fromURL url: URL) -> PhotoMetadata? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        return extract(fromSource: source)
+    }
+
+    static func extract(fromSource source: CGImageSource) -> PhotoMetadata? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let exifAux = props[kCGImagePropertyExifAuxDictionary] as? [CFString: Any]
+
+        var width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        var height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+            ?? (tiff?[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue
+            ?? 1
+
+        if (5...8).contains(orientation) {
+            swap(&width, &height)
+        }
+
+        let make = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lens = ((exif?[kCGImagePropertyExifLensModel] as? String)
+            ?? (exifAux?[kCGImagePropertyExifAuxLensModel] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first?.intValue
+        let exposureTime = (exif?[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue
+        let fNumber = (exif?[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue
+        let focalLength = (exif?[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue
+
+        let dateString = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
+            ?? (exif?[kCGImagePropertyExifDateTimeDigitized] as? String)
+            ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String)
+        let captureDate = dateString.flatMap(parseEXIFDate)
+
+        return PhotoMetadata(
+            cameraMake: make?.isEmpty == true ? nil : make,
+            cameraModel: model?.isEmpty == true ? nil : model,
+            lensModel: lens?.isEmpty == true ? nil : lens,
+            iso: iso,
+            exposureTime: exposureTime,
+            fNumber: fNumber,
+            focalLength: focalLength,
+            captureDate: captureDate,
+            pixelWidth: width,
+            pixelHeight: height
+        )
+    }
+
+    private static func parseEXIFDate(_ string: String) -> Date? {
+        dateLock.lock()
+        defer { dateLock.unlock() }
+        return exifDateFormatter.date(from: string.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+private extension PhotoMetadata {
+    func mergingMissing(from other: PhotoMetadata) -> PhotoMetadata {
+        PhotoMetadata(
+            cameraMake: cameraMake ?? other.cameraMake,
+            cameraModel: cameraModel ?? other.cameraModel,
+            lensModel: lensModel ?? other.lensModel,
+            iso: iso ?? other.iso,
+            exposureTime: exposureTime ?? other.exposureTime,
+            fNumber: fNumber ?? other.fNumber,
+            focalLength: focalLength ?? other.focalLength,
+            captureDate: captureDate ?? other.captureDate,
+            pixelWidth: pixelWidth > 0 ? pixelWidth : other.pixelWidth,
+            pixelHeight: pixelHeight > 0 ? pixelHeight : other.pixelHeight
+        )
     }
 }

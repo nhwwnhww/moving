@@ -103,8 +103,22 @@ public enum SupportedFormats {
     public static func nativeRAWSupported(cameraModel: String) -> Bool {
         let query = cameraModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return false }
+        let normalizedQuery = query
+            .replacingOccurrences(of: "mark ii", with: "m2")
+            .replacingOccurrences(of: "mark iii", with: "m3")
+            .replacingOccurrences(of: "mark iv", with: "m4")
+
         return CIRAWFilter.supportedCameraModels.contains { model in
-            model.lowercased().contains(query) || query.contains(model.lowercased())
+            let m = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !m.isEmpty else { return false }
+            if m.contains(query) || query.contains(m) {
+                return true
+            }
+            let normalizedModel = m
+                .replacingOccurrences(of: "mark ii", with: "m2")
+                .replacingOccurrences(of: "mark iii", with: "m3")
+                .replacingOccurrences(of: "mark iv", with: "m4")
+            return normalizedModel.contains(normalizedQuery) || normalizedQuery.contains(normalizedModel)
         }
     }
 }
