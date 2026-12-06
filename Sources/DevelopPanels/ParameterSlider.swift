@@ -56,6 +56,9 @@ struct ParameterSlider: View {
     @State private var textBuffer = ""
     @FocusState private var isFieldFocused: Bool
 
+    @State private var lastTrackTapTime: TimeInterval = 0
+    @State private var lastTrackTapX: CGFloat = 0
+
     var body: some View {
         VStack(spacing: 3) {
             HStack(spacing: 6) {
@@ -212,10 +215,20 @@ struct ParameterSlider: View {
                                 value = newVal
                             }
                         }
-                        .onEnded { _ in
+                        .onEnded { gesture in
                             if isDragging {
                                 isDragging = false
                                 onEditingChanged(false)
+                            }
+                            if abs(gesture.translation.width) < 3 && abs(gesture.translation.height) < 3 {
+                                let now = CFAbsoluteTimeGetCurrent()
+                                if (now - lastTrackTapTime) < 0.32 && abs(gesture.location.x - lastTrackTapX) < 12 {
+                                    lastTrackTapTime = 0
+                                    resetToDefault()
+                                } else {
+                                    lastTrackTapTime = now
+                                    lastTrackTapX = gesture.location.x
+                                }
                             }
                         }
                 )

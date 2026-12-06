@@ -101,6 +101,23 @@ final class AppState: ObservableObject {
             }
         }
     }
+    @Published var showShadowClipping: Bool = false {
+        didSet {
+            if oldValue != showShadowClipping {
+                refreshClippingOverlay()
+            }
+        }
+    }
+    @Published var showHighlightClipping: Bool = false {
+        didSet {
+            if oldValue != showHighlightClipping {
+                refreshClippingOverlay()
+            }
+        }
+    }
+    @Published var areSidebarsHidden: Bool = false
+    @Published var isFullscreenPreview: Bool = false
+    @Published var autoAdvanceEnabled: Bool = false
 
     @Published var copiedSettings: EditSettings?
     @Published var isExportSheetPresented: Bool = false
@@ -126,11 +143,24 @@ final class AppState: ObservableObject {
         let normalizedRect: CGRect
     }
 
-    @Published var renderedImage: CGImage?
+    @Published var renderedImage: CGImage? {
+        didSet {
+            if showShadowClipping || showHighlightClipping {
+                refreshClippingOverlay()
+            } else if clippingRenderedImage != nil {
+                clippingRenderedImage = nil
+            }
+        }
+    }
+    @Published var clippingRenderedImage: CGImage?
     @Published var renderedImageSize: CGSize = .zero
     @Published var viewportTile: ViewportTile?
     @Published var isRendering: Bool = false
     @Published var histogram: Histogram?
+
+    var displayedCanvasImage: CGImage? {
+        (showShadowClipping || showHighlightClipping) ? (clippingRenderedImage ?? renderedImage) : renderedImage
+    }
 
     // Canvas geometry updated from DevelopView
     var canvasPointSize: CGSize = CGSize(width: 1200, height: 800)
@@ -179,6 +209,7 @@ final class AppState: ObservableObject {
     private var fullRenderTask: Task<Void, Never>?
     private var panRefineTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
+    private var clippingTask: Task<Void, Never>?
     private var fullQualityRenderedKey: FullQualityKey?
     private var renderGeneration: UInt64 = 0
     private var lastHistogramTime: CFAbsoluteTime = 0
@@ -975,6 +1006,8 @@ final class AppState: ObservableObject {
             scheduleRender(immediatePreview: true)
         } else {
             isCropToolActive = false
+            isFullscreenPreview = false
+            clippingRenderedImage = nil
             resetZoom()
             cancelRenders()
         }
@@ -1032,9 +1065,61 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Rating & Flag
+    // MARK: - Rating, Flag & Creator Quick Modes
 
-    func setRating(_ rating: Int, for item: PhotoItem? = nil) {
+    func toggleClippingOverlay() {
+        guard activeModule == .develop else { return }
+        if showShadowClipping || showHighlightClipping {
+            showShadowClipping = false
+            showHighlightClipping = false
+            showToast("Clipping Warnings: Off")
+        } else {
+            showShadowClipping = true
+            showHighlightClipping = true
+            showToast("Clipping Warnings: On (Shadows/Highlights)")
+        }
+    }
+
+    func toggleAutoAdvance() {
+        autoAdvanceEnabled.toggle()
+        showToast(autoAdvanceEnabled ? "Auto-Advance: On" : "Auto-Advance: Off")
+    }
+
+    func refreshClippingOverlay() {
+        clippingTask?.cancel()
+        clippingTask = nil
+        let showHL = showHighlightClipping
+        let showSH = showShadowClipping
+        guard showHL || showSH,
+              activeModule == .develop,
+              let base = renderedImage else {
+            clippingRenderedImage = nil
+            return
+        }
+        let photoID = activePhotoID
+        let gen = renderGeneration
+        clippingTask = Task { [weak self] in
+            let overlaid = await Task.detached(priority: .userInitiated) {
+                ClippingOverlayRenderer.apply(
+                    to: base,
+                    showHighlights: showHL,
+                    showShadows: showSH
+                )
+            }.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.activeModule == .develop,
+                  self.activePhotoID == photoID,
+                  self.renderGeneration == gen,
+                  self.showHighlightClipping == showHL,
+                  self.showShadowClipping == showSH else {
+                return
+            }
+            self.clippingRenderedImage = overlaid
+        }
+    }
+
+    func setRating(_ rating: Int, for item: PhotoItem? = nil, allowAutoAdvance: Bool = false) {
         let clamped = max(0, min(5, rating))
         let targets = item.map { [$0] } ?? targetPhotosForBatchAction
         guard !targets.isEmpty else { return }
@@ -1042,14 +1127,28 @@ final class AppState: ObservableObject {
             target.rating = clamped
             scheduleSidecarSave(for: target)
         }
+        objectWillChange.send()
+        if allowAutoAdvance,
+           item == nil,
+           targets.count == 1,
+           (autoAdvanceEnabled || NSEvent.modifierFlags.contains(.capsLock)) {
+            selectNextPhoto()
+        }
     }
 
-    func setFlag(_ flag: PickFlag, for item: PhotoItem? = nil) {
+    func setFlag(_ flag: PickFlag, for item: PhotoItem? = nil, allowAutoAdvance: Bool = false) {
         let targets = item.map { [$0] } ?? targetPhotosForBatchAction
         guard !targets.isEmpty else { return }
         for target in targets {
             target.flag = flag
             scheduleSidecarSave(for: target)
+        }
+        objectWillChange.send()
+        if allowAutoAdvance,
+           item == nil,
+           targets.count == 1,
+           (autoAdvanceEnabled || NSEvent.modifierFlags.contains(.capsLock)) {
+            selectNextPhoto()
         }
     }
 
@@ -1139,6 +1238,7 @@ final class AppState: ObservableObject {
                 let label = EditSettings.describeChange(from: baseline, to: photo.settings)
                 photo.recordHistory(label: label, newSettings: photo.settings)
                 scheduleSidecarSave(for: photo)
+                objectWillChange.send()
             }
             if activeModule == .develop {
                 scheduleRender(immediatePreview: true)
@@ -1149,6 +1249,7 @@ final class AppState: ObservableObject {
     func undo() {
         guard let photo = activePhoto else { return }
         if photo.undo() {
+            objectWillChange.send()
             scheduleRender(immediatePreview: true)
             scheduleSidecarSave(for: photo)
             showToast("Undo: \(photo.history[photo.historyIndex].label)")
@@ -1158,6 +1259,7 @@ final class AppState: ObservableObject {
     func redo() {
         guard let photo = activePhoto else { return }
         if photo.redo() {
+            objectWillChange.send()
             scheduleRender(immediatePreview: true)
             scheduleSidecarSave(for: photo)
             showToast("Redo: \(photo.history[photo.historyIndex].label)")
@@ -1167,6 +1269,7 @@ final class AppState: ObservableObject {
     func jumpToHistory(index: Int) {
         guard let photo = activePhoto else { return }
         if photo.jumpToHistory(index: index) {
+            objectWillChange.send()
             scheduleRender(immediatePreview: true)
             scheduleSidecarSave(for: photo)
         }
@@ -1177,7 +1280,8 @@ final class AppState: ObservableObject {
         let updated = PresetLibrary.apply(preset, to: photo.settings)
         guard updated != photo.settings else { return }
         photo.settings = updated
-        photo.recordHistory(label: "Preset: \(preset.name)", newSettings: updated)
+        photo.recordHistory(label: "Apply Preset: \(preset.name)", newSettings: updated)
+        objectWillChange.send()
         scheduleRender(immediatePreview: true)
         scheduleSidecarSave(for: photo)
         showToast("Applied preset: \(preset.name)")
@@ -1196,12 +1300,17 @@ final class AppState: ObservableObject {
         }
         let targets = targetPhotosForBatchAction
         guard !targets.isEmpty else { return }
+        var changed = false
         for target in targets {
             if target.settings != copied {
                 target.settings = copied
                 target.recordHistory(label: "Paste Settings", newSettings: copied)
                 scheduleSidecarSave(for: target)
+                changed = true
             }
+        }
+        if changed {
+            objectWillChange.send()
         }
         if activeModule == .develop {
             scheduleRender(immediatePreview: true)
@@ -1220,6 +1329,9 @@ final class AppState: ObservableObject {
                 scheduleSidecarSave(for: target)
                 changedCount += 1
             }
+        }
+        if changedCount > 0 {
+            objectWillChange.send()
         }
         if activeModule == .develop {
             scheduleRender(immediatePreview: true)
@@ -1247,6 +1359,7 @@ final class AppState: ObservableObject {
             target.recordHistory(label: label, newSettings: updated)
             scheduleSidecarSave(for: target)
         }
+        objectWillChange.send()
         if activeModule == .develop {
             scheduleRender(immediatePreview: true)
         }
@@ -1498,6 +1611,8 @@ final class AppState: ObservableObject {
         fullRenderTask = nil
         panRefineTask?.cancel()
         panRefineTask = nil
+        clippingTask?.cancel()
+        clippingTask = nil
         cancelPrefetch()
         isRendering = false
     }

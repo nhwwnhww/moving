@@ -37,6 +37,27 @@ public struct PhotoMetadata: Sendable, Equatable {
         self.pixelHeight = pixelHeight
     }
 
+    public var displayCameraName: String? {
+        let trimmedMake = cameraMake?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = cameraModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let make = (trimmedMake?.isEmpty == false) ? trimmedMake : nil
+        let model = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
+
+        switch (make, model) {
+        case let (make?, model?):
+            if model.localizedCaseInsensitiveContains(make) {
+                return model
+            }
+            return "\(make) \(model)"
+        case let (nil, model?):
+            return model
+        case let (make?, nil):
+            return make
+        case (nil, nil):
+            return nil
+        }
+    }
+
     public var shutterSpeedDescription: String? {
         guard let t = exposureTime, t > 0 else { return nil }
         if t >= 0.5 {

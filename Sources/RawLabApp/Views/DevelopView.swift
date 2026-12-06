@@ -12,29 +12,35 @@ struct DevelopView: View {
     var body: some View {
         if let photo = appState.activePhoto {
             HStack(spacing: 0) {
-                DevelopLeftSidebar(appState: appState, photo: photo)
-                    .frame(width: 256)
+                if !appState.areSidebarsHidden && !appState.isFullscreenPreview {
+                    DevelopLeftSidebar(appState: appState, photo: photo)
+                        .frame(width: 256)
 
-                Divider().background(Color(white: 0.08))
+                    Divider().background(Color(white: 0.08))
+                }
 
                 developCanvas(for: photo)
 
-                Divider().background(Color(white: 0.08))
+                if !appState.areSidebarsHidden && !appState.isFullscreenPreview {
+                    Divider().background(Color(white: 0.08))
 
-                DevelopPanel(
-                    settings: Binding(
-                        get: { photo.settings },
-                        set: { appState.updateActiveSettings($0) }
-                    ),
-                    histogram: appState.histogram,
-                    asShotTemperature: photo.source?.asShotTemperature,
-                    asShotTint: photo.source?.asShotTint,
-                    isCropToolActive: $appState.isCropToolActive,
-                    onEditingChanged: { editing in
-                        appState.onEditingChanged(editing)
-                    }
-                )
-                .frame(width: 312)
+                    DevelopPanel(
+                        settings: Binding(
+                            get: { photo.settings },
+                            set: { appState.updateActiveSettings($0) }
+                        ),
+                        histogram: appState.histogram,
+                        asShotTemperature: photo.source?.asShotTemperature,
+                        asShotTint: photo.source?.asShotTint,
+                        isCropToolActive: $appState.isCropToolActive,
+                        showShadowClipping: $appState.showShadowClipping,
+                        showHighlightClipping: $appState.showHighlightClipping,
+                        onEditingChanged: { editing in
+                            appState.onEditingChanged(editing)
+                        }
+                    )
+                    .frame(width: 312)
+                }
             }
         } else {
             VStack(spacing: 12) {
@@ -60,7 +66,7 @@ struct DevelopView: View {
     private func developCanvas(for photo: PhotoItem) -> some View {
         VStack(spacing: 0) {
             ZStack {
-                Color(white: 0.08)
+                appState.isFullscreenPreview ? Color.black : Color(white: 0.08)
 
                 GeometryReader { geo in
                     let scale = NSScreen.main?.backingScaleFactor ?? 2.0
@@ -100,17 +106,18 @@ struct DevelopView: View {
                                 .cornerRadius(10)
                             }
                             .frame(width: canvasSize.width, height: canvasSize.height)
-                        } else if let cgImage = appState.renderedImage {
+                        } else if let cgImage = appState.displayedCanvasImage {
                             let imgW = CGFloat(cgImage.width)
                             let imgH = CGFloat(cgImage.height)
                             let fitted = fittedRect(
                                 imageSize: CGSize(width: imgW, height: imgH),
                                 in: canvasSize,
-                                padding: 20
+                                padding: appState.isFullscreenPreview ? 8 : 20
                             )
 
                             let activeTile: AppState.ViewportTile? = {
                                 guard !appState.isCropToolActive,
+                                      !(appState.showShadowClipping || appState.showHighlightClipping),
                                       appState.needsFullQuality,
                                       let tile = appState.viewportTile,
                                       tile.photoID == photo.id else {
@@ -212,56 +219,198 @@ struct DevelopView: View {
                 }
 
                 // Top overlays: Preview quality badge + Before/After badge
-                VStack {
-                    HStack {
-                        if let mode = photo.source?.mode, mode != .nativeRAW {
-                            HStack(spacing: 6) {
-                                Image(systemName: "info.circle.fill")
-                                    .foregroundColor(.orange)
-                                Text("Preview quality – camera not supported by macOS RAW engine")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.white)
+                if !appState.isFullscreenPreview {
+                    VStack {
+                        HStack {
+                            if let mode = photo.source?.mode, mode != .nativeRAW {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "info.circle.fill")
+                                        .foregroundColor(.orange)
+                                    Text("Preview quality – camera not supported by macOS RAW engine")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(.white)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.75))
+                                .cornerRadius(6)
+                                .help(photo.source?.nativeDecodeFailureReason ?? "Rendered from \(mode == .embeddedPreview ? "embedded preview" : "bitmap image")")
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.75))
-                            .cornerRadius(6)
-                            .help(photo.source?.nativeDecodeFailureReason ?? "Rendered from \(mode == .embeddedPreview ? "embedded preview" : "bitmap image")")
+
+                            Spacer()
+
+                            if appState.showBeforeAfter {
+                                Text("BEFORE (Original)")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(.black)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.yellow.opacity(0.9))
+                                    .cornerRadius(5)
+                            }
+
+                            if appState.isRendering {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .padding(6)
+                                    .background(Color.black.opacity(0.6))
+                                    .cornerRadius(6)
+                            }
                         }
+                        .padding(12)
 
                         Spacer()
-
-                        if appState.showBeforeAfter {
-                            Text("BEFORE (Original)")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Color.yellow.opacity(0.9))
-                                .cornerRadius(5)
-                        }
-
-                        if appState.isRendering {
-                            ProgressView()
-                                .controlSize(.small)
-                                .padding(6)
-                                .background(Color.black.opacity(0.6))
-                                .cornerRadius(6)
-                        }
                     }
-                    .padding(12)
-
-                    Spacer()
                 }
             }
 
-            canvasToolbar(for: photo)
+            if !appState.isFullscreenPreview {
+                DevelopCanvasToolbarView(appState: appState, photo: photo)
+            }
         }
     }
 
-    private func canvasToolbar(for photo: PhotoItem) -> some View {
+    private func fittedRect(imageSize: CGSize, in container: CGSize, padding: CGFloat) -> CGRect {
+        developFittedRect(imageSize: imageSize, in: container, padding: padding)
+    }
+
+    private func clampedPan(_ raw: CGSize, displaySize: CGSize, canvasSize: CGSize) -> CGSize {
+        developClampedPan(raw, displaySize: displaySize, canvasSize: canvasSize)
+    }
+
+    private func handleTrackpadMagnify(
+        magnification: CGFloat,
+        at localPt: CGPoint,
+        ended: Bool,
+        canvasSize: CGSize
+    ) {
+        guard magnification.isFinite,
+              let cg = appState.renderedImage,
+              canvasSize.width > 0,
+              canvasSize.height > 0 else { return }
+
+        let zoom = appState.zoomState
+        let oldScale = max(1.0, zoom.zoomScale)
+        let rawNewScale = oldScale * max(0.2, 1.0 + magnification)
+        let clampedNewScale = max(1.0, min(8.0, rawNewScale))
+
+        appState.setZoomScaleFromPinch(clampedNewScale, phaseEnded: ended)
+
+        if clampedNewScale <= 1.005 {
+            zoom.panOffset = .zero
+            zoom.dragStartPan = .zero
+            return
+        }
+
+        let fitted = fittedRect(
+            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+            in: canvasSize,
+            padding: appState.isFullscreenPreview ? 8 : 20
+        )
+        let ratio = clampedNewScale / oldScale
+        let dX = localPt.x - canvasSize.width / 2
+        let dY = localPt.y - canvasSize.height / 2
+        let nextX = dX - (dX - zoom.panOffset.width) * ratio
+        let nextY = dY - (dY - zoom.panOffset.height) * ratio
+        let nextDispSize = CGSize(width: fitted.width * clampedNewScale, height: fitted.height * clampedNewScale)
+        let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
+        zoom.panOffset = clamped
+        zoom.dragStartPan = clamped
+    }
+
+    private func handleTrackpadScroll(delta: CGSize, canvasSize: CGSize) {
+        let zoom = appState.zoomState
+        guard zoom.zoomScale > 1.01,
+              let cg = appState.renderedImage,
+              canvasSize.width > 0,
+              canvasSize.height > 0 else { return }
+
+        let fitted = fittedRect(
+            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+            in: canvasSize,
+            padding: appState.isFullscreenPreview ? 8 : 20
+        )
+        let scale = max(1.0, zoom.zoomScale)
+        let displaySize = CGSize(width: fitted.width * scale, height: fitted.height * scale)
+        let next = CGSize(
+            width: zoom.panOffset.width + delta.width,
+            height: zoom.panOffset.height + delta.height
+        )
+        let clamped = clampedPan(next, displaySize: displaySize, canvasSize: canvasSize)
+        zoom.panOffset = clamped
+        zoom.dragStartPan = clamped
+        appState.scheduleViewportPanRefine(delayMilliseconds: 120)
+    }
+
+    private func handleSmartMagnify(at localPt: CGPoint, canvasSize: CGSize) {
+        guard !appState.isCropToolActive else { return }
+        let zoom = appState.zoomState
+        if zoom.zoomScale > 1.01 || zoom.isZoomedTo100 {
+            appState.resetZoom()
+            return
+        }
+
+        let targetScale = appState.computed100PercentZoomScale()
+        if let cg = appState.renderedImage, canvasSize.width > 0, canvasSize.height > 0 {
+            let fitted = fittedRect(
+                imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+                in: canvasSize,
+                padding: 20
+            )
+            let dX = localPt.x - canvasSize.width / 2
+            let dY = localPt.y - canvasSize.height / 2
+            let nextX = dX - dX * targetScale
+            let nextY = dY - dY * targetScale
+            let nextDispSize = CGSize(width: fitted.width * targetScale, height: fitted.height * targetScale)
+            let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
+            zoom.panOffset = clamped
+            zoom.dragStartPan = clamped
+        }
+        zoom.zoomScale = targetScale
+        appState.isZoomedTo100 = true
+    }
+}
+
+// MARK: - Canvas Toolbar & Shared Layout Math
+
+private func developFittedRect(imageSize: CGSize, in container: CGSize, padding: CGFloat) -> CGRect {
+    let availW = max(1, container.width - padding * 2)
+    let availH = max(1, container.height - padding * 2)
+    guard imageSize.width > 0, imageSize.height > 0 else {
+        return CGRect(x: padding, y: padding, width: availW, height: availH)
+    }
+    let scale = min(availW / imageSize.width, availH / imageSize.height)
+    let w = imageSize.width * scale
+    let h = imageSize.height * scale
+    let x = (container.width - w) / 2
+    let y = (container.height - h) / 2
+    return CGRect(x: x, y: y, width: w, height: h)
+}
+
+private func developClampedPan(_ raw: CGSize, displaySize: CGSize, canvasSize: CGSize) -> CGSize {
+    guard raw.width.isFinite, raw.height.isFinite,
+          displaySize.width.isFinite, displaySize.height.isFinite else {
+        return .zero
+    }
+    let maxX = displaySize.width > canvasSize.width
+        ? (displaySize.width - canvasSize.width) / 2 + 24
+        : 0
+    let maxY = displaySize.height > canvasSize.height
+        ? (displaySize.height - canvasSize.height) / 2 + 24
+        : 0
+    return CGSize(
+        width: max(-maxX, min(maxX, raw.width)),
+        height: max(-maxY, min(maxY, raw.height))
+    )
+}
+
+private struct DevelopCanvasToolbarView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var photo: PhotoItem
+
+    var body: some View {
         HStack(spacing: 12) {
-            // Rating & Flag
+            // Rating, Flag & Auto-Advance
             HStack(spacing: 4) {
                 Button {
                     appState.setFlag(photo.flag == .pick ? .none : .pick, for: photo)
@@ -294,6 +443,21 @@ struct DevelopView: View {
                     }
                 }
                 .padding(.leading, 4)
+
+                Button {
+                    appState.toggleAutoAdvance()
+                } label: {
+                    Text("Auto")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(appState.autoAdvanceEnabled ? .white : Color(white: 0.6))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(appState.autoAdvanceEnabled ? Color.accentColor : Color(white: 0.22))
+                        .cornerRadius(4)
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 6)
+                .help("Auto-Advance after rating/flagging (or hold Caps Lock)")
             }
 
             Spacer()
@@ -318,7 +482,7 @@ struct DevelopView: View {
                     .cornerRadius(4)
             }
             .buttonStyle(.plain)
-            .help("Before / After (\\)")
+            .help("Hold or Press \\ for Before / After")
 
             // Rotate 90° CCW / CW
             Button {
@@ -365,16 +529,19 @@ struct DevelopView: View {
                 .frame(height: 14)
                 .background(Color(white: 0.25))
 
-            // Undo / Redo / Reset
+            // Undo / Redo
             Button {
                 appState.undo()
             } label: {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 12))
+                    .padding(4)
+                    .background(Color(white: 0.22))
+                    .cornerRadius(4)
             }
             .buttonStyle(.plain)
             .disabled(!photo.canUndo)
-            .foregroundColor(photo.canUndo ? Color(white: 0.85) : Color(white: 0.35))
+            .foregroundColor(photo.canUndo ? Color(white: 0.9) : Color(white: 0.35))
             .help("Undo (Cmd+Z)")
 
             Button {
@@ -382,26 +549,14 @@ struct DevelopView: View {
             } label: {
                 Image(systemName: "arrow.uturn.forward")
                     .font(.system(size: 12))
-            }
-            .buttonStyle(.plain)
-            .disabled(!photo.canRedo)
-            .foregroundColor(photo.canRedo ? Color(white: 0.85) : Color(white: 0.35))
-            .help("Redo (Cmd+Shift+Z)")
-
-            Button {
-                appState.resetAllSettings()
-            } label: {
-                Text("Reset All")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(photo.isEdited ? .white : Color(white: 0.45))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color(white: 0.24))
+                    .padding(4)
+                    .background(Color(white: 0.22))
                     .cornerRadius(4)
             }
             .buttonStyle(.plain)
-            .disabled(!photo.isEdited)
-            .help("Reset All Settings (Cmd+Shift+R)")
+            .disabled(!photo.canRedo)
+            .foregroundColor(photo.canRedo ? Color(white: 0.9) : Color(white: 0.35))
+            .help("Redo (Cmd+Shift+Z)")
         }
         .padding(.horizontal, 14)
         .frame(height: 36)
@@ -412,129 +567,6 @@ struct DevelopView: View {
                 .foregroundColor(Color(white: 0.08)),
             alignment: .top
         )
-    }
-
-    private func fittedRect(imageSize: CGSize, in container: CGSize, padding: CGFloat) -> CGRect {
-        let availW = max(1, container.width - padding * 2)
-        let availH = max(1, container.height - padding * 2)
-        guard imageSize.width > 0, imageSize.height > 0 else {
-            return CGRect(x: padding, y: padding, width: availW, height: availH)
-        }
-        let scale = min(availW / imageSize.width, availH / imageSize.height)
-        let w = imageSize.width * scale
-        let h = imageSize.height * scale
-        let x = (container.width - w) / 2
-        let y = (container.height - h) / 2
-        return CGRect(x: x, y: y, width: w, height: h)
-    }
-
-    private func clampedPan(_ raw: CGSize, displaySize: CGSize, canvasSize: CGSize) -> CGSize {
-        guard raw.width.isFinite, raw.height.isFinite,
-              displaySize.width.isFinite, displaySize.height.isFinite else {
-            return .zero
-        }
-        let maxX = displaySize.width > canvasSize.width
-            ? (displaySize.width - canvasSize.width) / 2 + 24
-            : 0
-        let maxY = displaySize.height > canvasSize.height
-            ? (displaySize.height - canvasSize.height) / 2 + 24
-            : 0
-        return CGSize(
-            width: max(-maxX, min(maxX, raw.width)),
-            height: max(-maxY, min(maxY, raw.height))
-        )
-    }
-
-    private func handleTrackpadMagnify(
-        magnification: CGFloat,
-        at localPt: CGPoint,
-        ended: Bool,
-        canvasSize: CGSize
-    ) {
-        guard magnification.isFinite,
-              let cg = appState.renderedImage,
-              canvasSize.width > 0,
-              canvasSize.height > 0 else { return }
-
-        let zoom = appState.zoomState
-        let oldScale = max(1.0, zoom.zoomScale)
-        let rawNewScale = oldScale * max(0.2, 1.0 + magnification)
-        let clampedNewScale = max(1.0, min(8.0, rawNewScale))
-
-        appState.setZoomScaleFromPinch(clampedNewScale, phaseEnded: ended)
-
-        if clampedNewScale <= 1.005 {
-            zoom.panOffset = .zero
-            zoom.dragStartPan = .zero
-            return
-        }
-
-        let fitted = fittedRect(
-            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
-            in: canvasSize,
-            padding: 20
-        )
-        let ratio = clampedNewScale / oldScale
-        let dX = localPt.x - canvasSize.width / 2
-        let dY = localPt.y - canvasSize.height / 2
-        let nextX = dX - (dX - zoom.panOffset.width) * ratio
-        let nextY = dY - (dY - zoom.panOffset.height) * ratio
-        let nextDispSize = CGSize(width: fitted.width * clampedNewScale, height: fitted.height * clampedNewScale)
-        let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
-        zoom.panOffset = clamped
-        zoom.dragStartPan = clamped
-    }
-
-    private func handleTrackpadScroll(delta: CGSize, canvasSize: CGSize) {
-        let zoom = appState.zoomState
-        guard zoom.zoomScale > 1.01,
-              let cg = appState.renderedImage,
-              canvasSize.width > 0,
-              canvasSize.height > 0 else { return }
-
-        let fitted = fittedRect(
-            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
-            in: canvasSize,
-            padding: 20
-        )
-        let scale = max(1.0, zoom.zoomScale)
-        let displaySize = CGSize(width: fitted.width * scale, height: fitted.height * scale)
-        let next = CGSize(
-            width: zoom.panOffset.width + delta.width,
-            height: zoom.panOffset.height + delta.height
-        )
-        let clamped = clampedPan(next, displaySize: displaySize, canvasSize: canvasSize)
-        zoom.panOffset = clamped
-        zoom.dragStartPan = clamped
-        appState.scheduleViewportPanRefine(delayMilliseconds: 120)
-    }
-
-    private func handleSmartMagnify(at localPt: CGPoint, canvasSize: CGSize) {
-        guard !appState.isCropToolActive else { return }
-        let zoom = appState.zoomState
-        if zoom.zoomScale > 1.01 || zoom.isZoomedTo100 {
-            appState.resetZoom()
-            return
-        }
-
-        let targetScale = appState.computed100PercentZoomScale()
-        if let cg = appState.renderedImage, canvasSize.width > 0, canvasSize.height > 0 {
-            let fitted = fittedRect(
-                imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
-                in: canvasSize,
-                padding: 20
-            )
-            let dX = localPt.x - canvasSize.width / 2
-            let dY = localPt.y - canvasSize.height / 2
-            let nextX = dX - dX * targetScale
-            let nextY = dY - dY * targetScale
-            let nextDispSize = CGSize(width: fitted.width * targetScale, height: fitted.height * targetScale)
-            let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
-            zoom.panOffset = clamped
-            zoom.dragStartPan = clamped
-        }
-        zoom.zoomScale = targetScale
-        appState.isZoomedTo100 = true
     }
 }
 
@@ -901,19 +933,11 @@ private struct DevelopLeftSidebar: View {
 
     private var navigatorContent: some View {
         VStack(spacing: 8) {
-            ZStack {
-                Color(white: 0.1)
-                if let preview = appState.renderedImage ?? photo.thumbnail {
-                    Image(decorative: preview, scale: 1.0, orientation: .up)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                } else {
-                    Image(systemName: "photo")
-                        .foregroundColor(Color(white: 0.4))
-                }
-            }
-            .frame(height: 130)
-            .cornerRadius(4)
+            NavigatorPreviewBox(
+                appState: appState,
+                photo: photo,
+                zoomState: appState.zoomState
+            )
 
             NavigatorZoomControls(
                 zoomState: appState.zoomState,
@@ -963,10 +987,8 @@ private struct DevelopLeftSidebar: View {
         VStack(alignment: .leading, spacing: 5) {
             metadataRow("File", photo.filename)
             if let meta = photo.metadata {
-                if let make = meta.cameraMake, let model = meta.cameraModel {
-                    metadataRow("Camera", "\(make) \(model)")
-                } else if let model = meta.cameraModel {
-                    metadataRow("Camera", model)
+                if let camera = meta.displayCameraName {
+                    metadataRow("Camera", camera)
                 }
                 if let lens = meta.lensModel {
                     metadataRow("Lens", lens)
@@ -1011,5 +1033,103 @@ private struct DevelopLeftSidebar: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private struct NavigatorPreviewBox: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var photo: PhotoItem
+    @ObservedObject var zoomState: ZoomController
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color(white: 0.1)
+
+                if let preview = appState.renderedImage ?? photo.thumbnail {
+                    let imgSize = CGSize(width: CGFloat(preview.width), height: CGFloat(preview.height))
+                    let thumbRect = developFittedRect(imageSize: imgSize, in: geo.size, padding: 2)
+
+                    Image(decorative: preview, scale: 1.0, orientation: .up)
+                        .resizable()
+                        .frame(width: thumbRect.width, height: thumbRect.height)
+                        .position(x: thumbRect.midX, y: thumbRect.midY)
+
+                    let canvasSize = appState.canvasPointSize
+                    let canvasFitted = developFittedRect(
+                        imageSize: imgSize,
+                        in: canvasSize,
+                        padding: appState.isFullscreenPreview ? 8 : 20
+                    ).size
+
+                    if !appState.isCropToolActive,
+                       let vr = ViewportCropMath.visibleNormalizedRect(
+                           fittedSize: canvasFitted,
+                           canvasSize: canvasSize,
+                           zoomScale: zoomState.zoomScale,
+                           panOffset: zoomState.panOffset
+                       ) {
+                        let boxW = max(8, vr.width * thumbRect.width)
+                        let boxH = max(8, vr.height * thumbRect.height)
+                        let boxCenterX = thumbRect.minX + vr.midX * thumbRect.width
+                        let boxCenterY = thumbRect.minY + vr.midY * thumbRect.height
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.18))
+                            .overlay(
+                                Rectangle()
+                                    .stroke(Color.white.opacity(0.92), lineWidth: 1.5)
+                            )
+                            .frame(width: boxW, height: boxH)
+                            .position(x: boxCenterX, y: boxCenterY)
+                            .allowsHitTesting(false)
+                    }
+                } else {
+                    Image(systemName: "photo")
+                        .foregroundColor(Color(white: 0.4))
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard !appState.isCropToolActive,
+                              zoomState.zoomScale > 1.01,
+                              let preview = appState.renderedImage ?? photo.thumbnail else { return }
+
+                        let imgSize = CGSize(width: CGFloat(preview.width), height: CGFloat(preview.height))
+                        let thumbRect = developFittedRect(imageSize: imgSize, in: geo.size, padding: 2)
+                        guard thumbRect.width > 1, thumbRect.height > 1 else { return }
+
+                        let u = (value.location.x - thumbRect.minX) / thumbRect.width
+                        let v = (value.location.y - thumbRect.minY) / thumbRect.height
+
+                        let canvasSize = appState.canvasPointSize
+                        let canvasFitted = developFittedRect(
+                            imageSize: imgSize,
+                            in: canvasSize,
+                            padding: appState.isFullscreenPreview ? 8 : 20
+                        ).size
+                        let rawPan = ViewportCropMath.panOffset(
+                            forNormalizedCenter: CGPoint(x: u, y: v),
+                            fittedSize: canvasFitted,
+                            zoomScale: zoomState.zoomScale
+                        )
+                        let displaySize = CGSize(
+                            width: canvasFitted.width * zoomState.zoomScale,
+                            height: canvasFitted.height * zoomState.zoomScale
+                        )
+                        let clamped = developClampedPan(rawPan, displaySize: displaySize, canvasSize: canvasSize)
+                        zoomState.panOffset = clamped
+                        zoomState.dragStartPan = clamped
+                    }
+                    .onEnded { _ in
+                        guard !appState.isCropToolActive, zoomState.zoomScale > 1.01 else { return }
+                        appState.scheduleViewportPanRefine(delayMilliseconds: 60)
+                    }
+            )
+        }
+        .frame(height: 130)
+        .cornerRadius(4)
     }
 }

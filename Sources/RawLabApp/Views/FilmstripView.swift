@@ -73,7 +73,7 @@ private struct FilmstripItemView: View {
 
     var body: some View {
         VStack(spacing: 2) {
-            ZStack(alignment: .topLeading) {
+            ZStack {
                 Color(white: 0.2)
 
                 if let cgImage = photo.thumbnail {
@@ -87,7 +87,10 @@ private struct FilmstripItemView: View {
                         .font(.system(size: 16))
                         .foregroundColor(photo.isMissing ? .orange : Color(white: 0.4))
                 }
-
+            }
+            .frame(width: 66, height: 66)
+            .clipped()
+            .overlay(alignment: .topLeading) {
                 HStack {
                     if photo.flag == .pick {
                         Image(systemName: "flag.fill")
@@ -107,8 +110,6 @@ private struct FilmstripItemView: View {
                 }
                 .padding(3)
             }
-            .frame(width: 66, height: 66)
-            .clipped()
             .opacity(photo.flag == .reject ? 0.45 : 1.0)
 
             HStack(spacing: 2) {

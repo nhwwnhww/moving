@@ -26,24 +26,70 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
     final class Coordinator {
         var appState: AppState
         private var monitor: Any?
+        private var resignObserver: NSObjectProtocol?
+        private var isHoldingBeforeAfter: Bool = false
+        private var priorBeforeAfterState: Bool = false
 
         init(appState: AppState) {
             self.appState = appState
         }
 
         func install() {
-            guard monitor == nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self else { return event }
-                return self.handleKeyDown(event) ? nil : event
+            if monitor == nil {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                    guard let self else { return event }
+                    switch event.type {
+                    case .keyDown:
+                        return self.handleKeyDown(event) ? nil : event
+                    case .keyUp:
+                        return self.handleKeyUp(event) ? nil : event
+                    default:
+                        return event
+                    }
+                }
+            }
+            if resignObserver == nil {
+                resignObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didResignKeyNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.releaseHeldBeforeAfterIfNeeded()
+                    }
+                }
             }
         }
 
         func uninstall() {
+            releaseHeldBeforeAfterIfNeeded()
             if let monitor {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
             }
+            if let resignObserver {
+                NotificationCenter.default.removeObserver(resignObserver)
+                self.resignObserver = nil
+            }
+        }
+
+        private func releaseHeldBeforeAfterIfNeeded() {
+            if isHoldingBeforeAfter {
+                isHoldingBeforeAfter = false
+                if appState.showBeforeAfter != priorBeforeAfterState {
+                    appState.showBeforeAfter = priorBeforeAfterState
+                }
+            }
+        }
+
+        private func handleKeyUp(_ event: NSEvent) -> Bool {
+            guard isHoldingBeforeAfter,
+                  let chars = event.charactersIgnoringModifiers,
+                  chars == "\\" else {
+                return false
+            }
+            releaseHeldBeforeAfterIfNeeded()
+            return true
         }
 
         private func handleKeyDown(_ event: NSEvent) -> Bool {
@@ -58,6 +104,7 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
             }
 
             let mods = event.modifierFlags.intersection([.command, .control, .option])
+            let hasShift = event.modifierFlags.contains(.shift)
 
             if (event.keyCode == 51 || event.keyCode == 117),
                (mods.isEmpty || mods == [.command]) {
@@ -65,22 +112,34 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
                 return true
             }
 
-            if mods == [.command] || mods == [.command, .shift],
+            // Cmd/Ctrl + Z (Undo) and Cmd/Ctrl + Shift + Z (Redo)
+            if (mods == [.command] || mods == [.control]),
+               let chars = event.charactersIgnoringModifiers?.lowercased(),
+               chars == "z" {
+                if hasShift {
+                    appState.redo()
+                } else {
+                    appState.undo()
+                }
+                return true
+            }
+
+            if mods == [.command],
                let chars = event.charactersIgnoringModifiers {
-                if mods == [.command], chars == "]" {
+                if chars == "]" && !hasShift {
                     appState.rotateClockwise()
                     return true
-                } else if mods == [.command], chars == "[" {
+                } else if chars == "[" && !hasShift {
                     appState.rotateCounterClockwise()
                     return true
                 } else if appState.activeModule == .develop && !appState.isCropToolActive {
                     if chars == "=" || chars == "+" {
                         appState.zoomIn()
                         return true
-                    } else if mods == [.command], chars == "-" {
+                    } else if chars == "-" && !hasShift {
                         appState.zoomOut()
                         return true
-                    } else if mods == [.command], chars == "0" {
+                    } else if chars == "0" && !hasShift {
                         appState.resetZoom()
                         return true
                     }
@@ -89,8 +148,24 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
 
             guard mods.isEmpty else { return false }
 
-            // Arrow keys for previous / next photo
+            // Non-character navigation & layout keys
             switch event.keyCode {
+            case 48: // Tab: toggle sidebars in Develop
+                if appState.activeModule == .develop {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        appState.areSidebarsHidden.toggle()
+                    }
+                    return true
+                }
+                return false
+            case 53: // Escape: exit fullscreen preview
+                if appState.isFullscreenPreview {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        appState.isFullscreenPreview = false
+                    }
+                    return true
+                }
+                return false
             case 123: // Left arrow
                 appState.selectPreviousPhoto()
                 return true
@@ -112,32 +187,46 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
             case "d":
                 appState.setModule(.develop)
                 return true
+            case "f":
+                if appState.activeModule == .develop {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        appState.isFullscreenPreview.toggle()
+                    }
+                    return true
+                }
+                return false
+            case "j":
+                if appState.activeModule == .develop {
+                    appState.toggleClippingOverlay()
+                    return true
+                }
+                return false
             case "0":
-                appState.setRating(0)
+                appState.setRating(0, allowAutoAdvance: true)
                 return true
             case "1":
-                appState.setRating(1)
+                appState.setRating(1, allowAutoAdvance: true)
                 return true
             case "2":
-                appState.setRating(2)
+                appState.setRating(2, allowAutoAdvance: true)
                 return true
             case "3":
-                appState.setRating(3)
+                appState.setRating(3, allowAutoAdvance: true)
                 return true
             case "4":
-                appState.setRating(4)
+                appState.setRating(4, allowAutoAdvance: true)
                 return true
             case "5":
-                appState.setRating(5)
+                appState.setRating(5, allowAutoAdvance: true)
                 return true
             case "p":
-                appState.setFlag(.pick)
+                appState.setFlag(.pick, allowAutoAdvance: true)
                 return true
             case "x":
-                appState.setFlag(.reject)
+                appState.setFlag(.reject, allowAutoAdvance: true)
                 return true
             case "u":
-                appState.setFlag(.none)
+                appState.setFlag(.none, allowAutoAdvance: true)
                 return true
             case "z":
                 if appState.activeModule == .develop && !appState.isCropToolActive {
@@ -147,7 +236,11 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
                 return false
             case "\\":
                 if appState.activeModule == .develop {
-                    appState.showBeforeAfter.toggle()
+                    if !event.isARepeat && !isHoldingBeforeAfter {
+                        priorBeforeAfterState = appState.showBeforeAfter
+                        isHoldingBeforeAfter = true
+                        appState.showBeforeAfter = true
+                    }
                     return true
                 }
                 return false

@@ -104,4 +104,61 @@ public enum ViewportCropMath {
 
         return ViewportTileSpec(pixelRect: pixelRect, normalizedRect: normalizedRect)
     }
+
+    /// Computes the exact top-left normalized (`0...1`) rectangle currently visible in the
+    /// Develop canvas for Navigator viewport display. Returns `nil` at Fit zoom (`<= 1.01`).
+    public static func visibleNormalizedRect(
+        fittedSize: CGSize,
+        canvasSize: CGSize,
+        zoomScale: CGFloat,
+        panOffset: CGSize
+    ) -> CGRect? {
+        guard zoomScale > 1.01,
+              fittedSize.width > 1,
+              fittedSize.height > 1,
+              canvasSize.width > 1,
+              canvasSize.height > 1 else {
+            return nil
+        }
+
+        let displayW = fittedSize.width * zoomScale
+        let displayH = fittedSize.height * zoomScale
+        let imgMinX = canvasSize.width * 0.5 + panOffset.width - displayW * 0.5
+        let imgMinY = canvasSize.height * 0.5 + panOffset.height - displayH * 0.5
+        let imgMaxX = imgMinX + displayW
+        let imgMaxY = imgMinY + displayH
+
+        let visMinX = max(imgMinX, 0)
+        let visMaxX = min(imgMaxX, canvasSize.width)
+        let visMinY = max(imgMinY, 0)
+        let visMaxY = min(imgMaxY, canvasSize.height)
+
+        guard visMaxX > visMinX, visMaxY > visMinY else {
+            return nil
+        }
+
+        let u0 = max(0, min(1, (visMinX - imgMinX) / displayW))
+        let u1 = max(0, min(1, (visMaxX - imgMinX) / displayW))
+        let v0 = max(0, min(1, (visMinY - imgMinY) / displayH))
+        let v1 = max(0, min(1, (visMaxY - imgMinY) / displayH))
+
+        return CGRect(x: u0, y: v0, width: max(0.01, u1 - u0), height: max(0.01, v1 - v0))
+    }
+
+    /// Computes the canvas `panOffset` that centers the given normalized (`0...1`, top-left)
+    /// point on the canvas at the current `zoomScale`.
+    public static func panOffset(
+        forNormalizedCenter center: CGPoint,
+        fittedSize: CGSize,
+        zoomScale: CGFloat
+    ) -> CGSize {
+        let clampedU = max(0, min(1, center.x))
+        let clampedV = max(0, min(1, center.y))
+        let displayW = fittedSize.width * max(1.0, zoomScale)
+        let displayH = fittedSize.height * max(1.0, zoomScale)
+        return CGSize(
+            width: (0.5 - clampedU) * displayW,
+            height: (0.5 - clampedV) * displayH
+        )
+    }
 }

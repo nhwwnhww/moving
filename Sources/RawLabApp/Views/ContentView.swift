@@ -8,7 +8,9 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
-                TopBarView(appState: appState)
+                if !appState.isFullscreenPreview {
+                    TopBarView(appState: appState)
+                }
 
                 Group {
                     switch appState.activeModule {
@@ -20,11 +22,11 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if !appState.photos.isEmpty {
+                if !appState.photos.isEmpty && !appState.isFullscreenPreview {
                     FilmstripView(appState: appState)
                 }
             }
-            .background(Color(white: 0.12))
+            .background(appState.isFullscreenPreview ? Color.black : Color(white: 0.12))
 
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 8)

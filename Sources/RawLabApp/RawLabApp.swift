@@ -125,6 +125,18 @@ struct RawLabApp: App {
                     appState.showBeforeAfter.toggle()
                 }
                 .disabled(appState.activeModule != .develop)
+                Button("Toggle Clipping Warnings (J)") {
+                    appState.toggleClippingOverlay()
+                }
+                .disabled(appState.activeModule != .develop)
+                Button("Toggle Sidebars (Tab)") {
+                    appState.areSidebarsHidden.toggle()
+                }
+                .disabled(appState.activeModule != .develop)
+                Button("Toggle Fullscreen Preview (F)") {
+                    appState.isFullscreenPreview.toggle()
+                }
+                .disabled(appState.activeModule != .develop)
                 Button("Toggle Crop Tool") {
                     appState.isCropToolActive.toggle()
                 }
@@ -175,6 +187,8 @@ struct RawLabApp: App {
                         appState.setRating(stars)
                     }
                 }
+                Divider()
+                Toggle("Auto-Advance (or Hold Caps Lock)", isOn: $appState.autoAdvanceEnabled)
                 Divider()
                 Button("Delete Selected…") {
                     guard !(NSApp.currentEvent?.type == .keyDown &&

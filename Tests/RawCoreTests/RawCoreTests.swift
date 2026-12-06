@@ -888,4 +888,21 @@ final class RawCoreTests: XCTestCase {
         let mdat = box("mdat", payload: mdatPayload)
         return ftyp + moov + mdat
     }
+
+    func testDisplayCameraNameDeduplicatesMakeAndModel() {
+        let canon = PhotoMetadata(cameraMake: "Canon", cameraModel: "Canon EOS R6 V")
+        XCTAssertEqual(canon.displayCameraName, "Canon EOS R6 V")
+
+        let caseInsensitive = PhotoMetadata(cameraMake: "CANON", cameraModel: "Canon EOS R5")
+        XCTAssertEqual(caseInsensitive.displayCameraName, "Canon EOS R5")
+
+        let separate = PhotoMetadata(cameraMake: "Nikon", cameraModel: "Z 8")
+        XCTAssertEqual(separate.displayCameraName, "Nikon Z 8")
+
+        let modelOnly = PhotoMetadata(cameraMake: nil, cameraModel: "X-T5")
+        XCTAssertEqual(modelOnly.displayCameraName, "X-T5")
+
+        let empty = PhotoMetadata(cameraMake: " ", cameraModel: nil)
+        XCTAssertNil(empty.displayCameraName)
+    }
 }

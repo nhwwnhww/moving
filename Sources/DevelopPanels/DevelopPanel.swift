@@ -7,6 +7,8 @@ public struct DevelopPanel: View {
     private let asShotTemperature: Double?
     private let asShotTint: Double?
     @Binding private var isCropToolActive: Bool
+    @Binding private var showShadowClipping: Bool
+    @Binding private var showHighlightClipping: Bool
     private let onEditingChanged: (Bool) -> Void
 
     @State private var expandHistogram = true
@@ -23,6 +25,8 @@ public struct DevelopPanel: View {
         asShotTemperature: Double?,
         asShotTint: Double?,
         isCropToolActive: Binding<Bool>,
+        showShadowClipping: Binding<Bool> = .constant(false),
+        showHighlightClipping: Binding<Bool> = .constant(false),
         onEditingChanged: @escaping (Bool) -> Void
     ) {
         self._settings = settings
@@ -30,6 +34,8 @@ public struct DevelopPanel: View {
         self.asShotTemperature = asShotTemperature
         self.asShotTint = asShotTint
         self._isCropToolActive = isCropToolActive
+        self._showShadowClipping = showShadowClipping
+        self._showHighlightClipping = showHighlightClipping
         self.onEditingChanged = onEditingChanged
     }
 
@@ -38,7 +44,11 @@ public struct DevelopPanel: View {
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
                     PanelSection(title: "Histogram", isExpanded: $expandHistogram) {
-                        HistogramView(histogram: histogram)
+                        HistogramView(
+                            histogram: histogram,
+                            showShadowClipping: $showShadowClipping,
+                            showHighlightClipping: $showHighlightClipping
+                        )
                     }
 
                     BasicSection(
@@ -83,8 +93,24 @@ public struct DevelopPanel: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 8) {
+                Button("Sync…") {}
+                    .buttonStyle(.plain)
+                    .font(DevelopTheme.smallActionFont)
+                    .foregroundStyle(DevelopTheme.labelMuted)
+                    .disabled(true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(DevelopTheme.wellBackground.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(DevelopTheme.border.opacity(0.6), lineWidth: 0.75)
+                    )
+                    .help("Sync Settings across selected photos (Coming Soon)")
+
                 Spacer()
+
                 Button("Reset All") {
                     onEditingChanged(true)
                     settings = .default
@@ -102,6 +128,7 @@ public struct DevelopPanel: View {
                     RoundedRectangle(cornerRadius: 4)
                         .stroke(DevelopTheme.border, lineWidth: 0.75)
                 )
+                .help("Reset All Settings (Cmd+Shift+R)")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)

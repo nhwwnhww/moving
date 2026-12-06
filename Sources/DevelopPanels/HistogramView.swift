@@ -3,9 +3,17 @@ import SwiftUI
 
 public struct HistogramView: View {
     public let histogram: Histogram?
+    @Binding private var showShadowClipping: Bool
+    @Binding private var showHighlightClipping: Bool
 
-    public init(histogram: Histogram?) {
+    public init(
+        histogram: Histogram?,
+        showShadowClipping: Binding<Bool> = .constant(false),
+        showHighlightClipping: Binding<Bool> = .constant(false)
+    ) {
         self.histogram = histogram
+        self._showShadowClipping = showShadowClipping
+        self._showHighlightClipping = showHighlightClipping
     }
 
     public var body: some View {
@@ -34,21 +42,33 @@ public struct HistogramView: View {
             }
 
             HStack {
-                ClippingIndicator(
-                    isClipped: histogram?.shadowsClipped ?? false,
-                    activeColor: Color(red: 0.45, green: 0.72, blue: 1.0),
-                    alignLeft: true
-                )
-                .help(histogram?.shadowsClipped == true ? "Shadow clipping detected" : "No shadow clipping")
+                Button {
+                    showShadowClipping.toggle()
+                } label: {
+                    ClippingIndicator(
+                        isClipped: histogram?.shadowsClipped ?? false,
+                        isOverlayEnabled: showShadowClipping,
+                        activeColor: Color(red: 0.45, green: 0.72, blue: 1.0),
+                        alignLeft: true
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Shadow Clipping Warning (J)\(histogram?.shadowsClipped == true ? " – Clipped shadows detected" : "")")
 
                 Spacer()
 
-                ClippingIndicator(
-                    isClipped: histogram?.highlightsClipped ?? false,
-                    activeColor: Color(red: 1.0, green: 0.42, blue: 0.35),
-                    alignLeft: false
-                )
-                .help(histogram?.highlightsClipped == true ? "Highlight clipping detected" : "No highlight clipping")
+                Button {
+                    showHighlightClipping.toggle()
+                } label: {
+                    ClippingIndicator(
+                        isClipped: histogram?.highlightsClipped ?? false,
+                        isOverlayEnabled: showHighlightClipping,
+                        activeColor: Color(red: 1.0, green: 0.42, blue: 0.35),
+                        alignLeft: false
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Highlight Clipping Warning (J)\(histogram?.highlightsClipped == true ? " – Clipped highlights detected" : "")")
             }
             .padding(5)
         }
@@ -111,17 +131,24 @@ public struct HistogramView: View {
 
 private struct ClippingIndicator: View {
     let isClipped: Bool
+    let isOverlayEnabled: Bool
     let activeColor: Color
     let alignLeft: Bool
 
     var body: some View {
         TriangleMarker(pointRight: !alignLeft)
-            .fill(isClipped ? activeColor : Color.white.opacity(0.14))
+            .fill(isClipped || isOverlayEnabled ? activeColor : Color.white.opacity(0.18))
             .frame(width: 9, height: 9)
-            .overlay(
-                TriangleMarker(pointRight: !alignLeft)
-                    .stroke(Color.black.opacity(0.45), lineWidth: 0.75)
+            .padding(4)
+            .background(
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(isOverlayEnabled ? Color.white.opacity(0.14) : Color.clear)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 3)
+                    .stroke(isOverlayEnabled ? activeColor.opacity(0.95) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
     }
 }
 

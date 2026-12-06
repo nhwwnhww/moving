@@ -242,4 +242,98 @@ final class PreviewPipelineTests: XCTestCase {
         pipeline.evictAllDecodedCaches()
         XCTAssertFalse(source.hasCachedHalfLibRaw)
     }
+
+    // MARK: - Navigator Math & Clipping Overlay Tests
+
+    func testNavigatorVisibleRectAndPanOffsetRoundTrip() {
+        let fitted = CGSize(width: 600, height: 900)
+        let canvas = CGSize(width: 600, height: 900)
+
+        XCTAssertNil(
+            ViewportCropMath.visibleNormalizedRect(
+                fittedSize: fitted,
+                canvasSize: canvas,
+                zoomScale: 1.0,
+                panOffset: .zero
+            )
+        )
+
+        let targetCenter = CGPoint(x: 0.25, y: 0.75)
+        let zoom: CGFloat = 3.0
+        let pan = ViewportCropMath.panOffset(
+            forNormalizedCenter: targetCenter,
+            fittedSize: fitted,
+            zoomScale: zoom
+        )
+        let vr = ViewportCropMath.visibleNormalizedRect(
+            fittedSize: fitted,
+            canvasSize: canvas,
+            zoomScale: zoom,
+            panOffset: pan
+        )
+        XCTAssertNotNil(vr)
+        if let vr {
+            XCTAssertEqual(vr.midX, targetCenter.x, accuracy: 0.01)
+            XCTAssertEqual(vr.midY, targetCenter.y, accuracy: 0.01)
+            XCTAssertEqual(vr.width, 1.0 / zoom, accuracy: 0.01)
+            XCTAssertEqual(vr.height, 1.0 / zoom, accuracy: 0.01)
+        }
+    }
+
+    func testClippingOverlayRendererColorsHighlightsRedAndShadowsBlue() throws {
+        // 30x10 horizontal strip: [0..10) pure black, [10..20) mid-gray, [20..30) pure white
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 30,
+            height: 10,
+            bitsPerComponent: 8,
+            bytesPerRow: 30 * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 10, height: 10))
+        ctx.setFillColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1.0)
+        ctx.fill(CGRect(x: 10, y: 0, width: 10, height: 10))
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 20, y: 0, width: 10, height: 10))
+        let strip = try XCTUnwrap(ctx.makeImage())
+
+        let overlaid = try XCTUnwrap(
+            ClippingOverlayRenderer.apply(
+                to: strip,
+                showHighlights: true,
+                showShadows: true
+            )
+        )
+        XCTAssertEqual(overlaid.width, 30)
+        XCTAssertEqual(overlaid.height, 10)
+
+        var rgba = [UInt8](repeating: 0, count: 30 * 10 * 4)
+        let readCtx = try XCTUnwrap(CGContext(
+            data: &rgba,
+            width: 30,
+            height: 10,
+            bitsPerComponent: 8,
+            bytesPerRow: 30 * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        readCtx.draw(overlaid, in: CGRect(x: 0, y: 0, width: 30, height: 10))
+
+        func pixel(atX x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+            let idx = (y * 30 + x) * 4
+            return (rgba[idx], rgba[idx + 1], rgba[idx + 2])
+        }
+
+        let shadowPx = pixel(atX: 5, y: 5)
+        let midPx = pixel(atX: 15, y: 5)
+        let highlightPx = pixel(atX: 25, y: 5)
+
+        XCTAssertGreaterThan(Int(shadowPx.b), Int(shadowPx.r) + 120)
+        XCTAssertEqual(Int(midPx.r), Int(midPx.g), accuracy: 8)
+        XCTAssertEqual(Int(midPx.g), Int(midPx.b), accuracy: 8)
+        XCTAssertGreaterThan(Int(highlightPx.r), Int(highlightPx.b) + 120)
+    }
 }
