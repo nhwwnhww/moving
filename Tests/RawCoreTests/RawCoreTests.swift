@@ -333,6 +333,94 @@ final class RawCoreTests: XCTestCase {
         XCTAssertEqual(thumbNoDouble.height, 60)
     }
 
+    func testCR3CMT1Orientation6WithExplicitJPEGEXIF1() async throws {
+        // Landscape 60x40 JPEG that explicitly writes EXIF orientation = 1
+        let explicitOrient1JPEG = makeSplitColorJPEGData(width: 60, height: 40, orientation: 1)
+        let cr3Data = buildSyntheticCR3(
+            mdatPayloads: [explicitOrient1JPEG],
+            prvwJPEG: nil,
+            useCo64: true,
+            cmt1Orientation: 6,
+            cmt1LittleEndian: true
+        )
+        let cr3URL = tempDir.appendingPathComponent("explicit_exif1_cmt6.cr3")
+        try cr3Data.write(to: cr3URL)
+
+        let source = try RawImageSource(url: cr3URL)
+        XCTAssertEqual(source.mode, .embeddedPreview)
+        XCTAssertEqual(source.orientation, .right)
+        XCTAssertEqual(source.nativeSize, CGSize(width: 40, height: 60))
+        let failureReason = try XCTUnwrap(source.nativeDecodeFailureReason)
+        XCTAssertTrue(failureReason.contains("cr3Orientation=6"))
+        XCTAssertTrue(failureReason.contains("resolvedOrientation=6"))
+
+        let ci = try source.makeImage(options: RawDecodeOptions())
+        XCTAssertEqual(ci.extent.width, 40, accuracy: 0.5)
+        XCTAssertEqual(ci.extent.height, 60, accuracy: 0.5)
+
+        let swCtx = CIContext(options: [.useSoftwareRenderer: true])
+        let rendered = try XCTUnwrap(swCtx.createCGImage(ci, from: ci.extent))
+        assertPixelIsReddish(rendered, x: 20, y: 10)
+        assertPixelIsBluish(rendered, x: 20, y: 50)
+
+        let preview = try XCTUnwrap(source.embeddedPreview(maxPixelSize: nil))
+        XCTAssertEqual(preview.width, 40)
+        XCTAssertEqual(preview.height, 60)
+        assertPixelIsReddish(preview, x: 20, y: 10)
+        assertPixelIsBluish(preview, x: 20, y: 50)
+
+        let thumbOpt = await ThumbnailService.thumbnail(for: cr3URL, maxPixelSize: 60)
+        let thumb = try XCTUnwrap(thumbOpt)
+        XCTAssertEqual(thumb.width, 40)
+        XCTAssertEqual(thumb.height, 60)
+        assertPixelIsReddish(thumb, x: 20, y: 10)
+        assertPixelIsBluish(thumb, x: 20, y: 50)
+    }
+
+    func testCR3TkhdMatrixOrientationFallbackWhenCMT1Absent() throws {
+        let jpeg = makeSplitColorJPEGData(width: 60, height: 40)
+
+        // 90° CW matrix (a=0, b=1, c=-1, d=0) -> orientation 6
+        let cwData = buildSyntheticCR3(
+            mdatPayloads: [jpeg],
+            prvwJPEG: nil,
+            useCo64: true,
+            cmt1Orientation: nil,
+            tkhdMatrix: (0, 0x0001_0000, -0x0001_0000, 0)
+        )
+        let cwURL = tempDir.appendingPathComponent("tkhd_cw.cr3")
+        try cwData.write(to: cwURL)
+        XCTAssertEqual(CR3Container.orientation(from: cwURL), 6)
+
+        let source = try RawImageSource(url: cwURL)
+        XCTAssertEqual(source.orientation, .right)
+        XCTAssertEqual(source.nativeSize, CGSize(width: 40, height: 60))
+
+        // 90° CCW matrix (a=0, b=-1, c=1, d=0) -> orientation 8, even when CMT1 says 1
+        let ccwData = buildSyntheticCR3(
+            mdatPayloads: [jpeg],
+            prvwJPEG: nil,
+            useCo64: true,
+            cmt1Orientation: 1,
+            tkhdMatrix: (0, -0x0001_0000, 0x0001_0000, 0)
+        )
+        let ccwURL = tempDir.appendingPathComponent("tkhd_ccw.cr3")
+        try ccwData.write(to: ccwURL)
+        XCTAssertEqual(CR3Container.orientation(from: ccwURL), 8)
+
+        // 180° matrix (a=-1, b=0, c=0, d=-1) -> orientation 3
+        let rot180Data = buildSyntheticCR3(
+            mdatPayloads: [jpeg],
+            prvwJPEG: nil,
+            useCo64: true,
+            cmt1Orientation: nil,
+            tkhdMatrix: (-0x0001_0000, 0, 0, -0x0001_0000)
+        )
+        let rot180URL = tempDir.appendingPathComponent("tkhd_180.cr3")
+        try rot180Data.write(to: rot180URL)
+        XCTAssertEqual(CR3Container.orientation(from: rot180URL), 3)
+    }
+
     // MARK: - Helpers
 
     private func writeTestImage(
@@ -407,7 +495,7 @@ final class RawCoreTests: XCTestCase {
         return data as Data
     }
 
-    private func makeSplitColorJPEGData(width: Int, height: Int) -> Data {
+    private func makeSplitColorJPEGData(width: Int, height: Int, orientation: Int? = nil) -> Data {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
         let ctx = CGContext(
             data: nil,
@@ -426,7 +514,12 @@ final class RawCoreTests: XCTestCase {
 
         let data = NSMutableData()
         let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+        var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 1.0]
+        if let orientation {
+            props[kCGImagePropertyOrientation] = orientation
+            props[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFOrientation: orientation]
+        }
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
         CGImageDestinationFinalize(dest)
         return data as Data
     }
@@ -467,7 +560,8 @@ final class RawCoreTests: XCTestCase {
         prvwJPEG: Data?,
         useCo64: Bool,
         cmt1Orientation: Int? = nil,
-        cmt1LittleEndian: Bool = true
+        cmt1LittleEndian: Bool = true,
+        tkhdMatrix: (a: Int32, b: Int32, c: Int32, d: Int32)? = nil
     ) -> Data {
         func u16(_ v: UInt16, littleEndian: Bool) -> Data {
             var val = littleEndian ? v.littleEndian : v.bigEndian
@@ -566,7 +660,24 @@ final class RawCoreTests: XCTestCase {
                 let stbl = box("stbl", payload: stsd + stsz + offsetBox)
                 let minf = box("minf", payload: stbl)
                 let mdia = box("mdia", payload: minf)
-                let trak = box("trak", payload: mdia)
+                var trakChildren = Data()
+                if let tkhdMatrix, idx == 0 {
+                    // tkhd version 0: 40 bytes before matrix, 36 bytes matrix, 8 bytes width/height
+                    var tkhdPayload = Data(repeating: 0, count: 40)
+                    tkhdPayload.append(u32be(UInt32(bitPattern: tkhdMatrix.a)))
+                    tkhdPayload.append(u32be(UInt32(bitPattern: tkhdMatrix.b)))
+                    tkhdPayload.append(u32be(0))
+                    tkhdPayload.append(u32be(UInt32(bitPattern: tkhdMatrix.c)))
+                    tkhdPayload.append(u32be(UInt32(bitPattern: tkhdMatrix.d)))
+                    tkhdPayload.append(u32be(0))
+                    tkhdPayload.append(u32be(0))
+                    tkhdPayload.append(u32be(0))
+                    tkhdPayload.append(u32be(0x4000_0000))
+                    tkhdPayload.append(Data(repeating: 0, count: 8))
+                    trakChildren.append(box("tkhd", payload: tkhdPayload))
+                }
+                trakChildren.append(mdia)
+                let trak = box("trak", payload: trakChildren)
                 traks.append(trak)
             }
             return box("moov", payload: traks + uuidBox)

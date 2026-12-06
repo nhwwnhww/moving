@@ -75,7 +75,8 @@ public enum CR3Container {
         return largest
     }
 
-    /// Reads TIFF IFD0 tag 0x0112 (Orientation, 1...8) from the CMT1 box inside a CR3 container.
+    /// Reads TIFF IFD0 tag 0x0112 (Orientation, 1...8) from the CMT1 box inside a CR3 container,
+    /// falling back to `moov > trak > tkhd` 3x3 rotation matrix if CMT1 is missing or reports 1.
     public static func orientation(from url: URL) -> Int? {
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
@@ -86,36 +87,135 @@ public enum CR3Container {
 
     static func orientation(from data: Data) -> Int? {
         guard data.count >= 12 else { return nil }
+        var cmt1Orientation: Int?
+        var tkhdOrientation: Int?
+
         var offset = 0
         while offset < data.count {
             guard let box = readBox(in: data, at: offset, limit: data.count) else { break }
             if box.type == "moov" {
-                if let value = findOrientationInContainer(in: data, start: box.payloadStart, end: box.boxEnd) {
-                    return value
+                let found = scanMoovForOrientation(in: data, start: box.payloadStart, end: box.boxEnd)
+                if cmt1Orientation == nil {
+                    cmt1Orientation = found.cmt1
+                } else if let c = found.cmt1, c != 1, cmt1Orientation == 1 {
+                    cmt1Orientation = c
+                }
+                if tkhdOrientation == nil {
+                    tkhdOrientation = found.tkhd
                 }
             } else if box.type == "uuid" {
-                if let value = findOrientationInUUID(in: data, start: box.payloadStart, end: box.boxEnd) {
-                    return value
+                if let c = findCMT1Orientation(in: data, start: box.payloadStart + 16, end: box.boxEnd) {
+                    if cmt1Orientation == nil || (c != 1 && cmt1Orientation == 1) {
+                        cmt1Orientation = c
+                    }
+                }
+            } else if box.type == "CMT1" {
+                if let c = parseTIFFOrientation(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    if cmt1Orientation == nil || (c != 1 && cmt1Orientation == 1) {
+                        cmt1Orientation = c
+                    }
                 }
             }
             if box.boxEnd <= offset { break }
             offset = box.boxEnd
         }
-        return nil
+
+        if let c = cmt1Orientation, c != 1 {
+            return c
+        }
+        if let t = tkhdOrientation, t != 1 {
+            return t
+        }
+        return cmt1Orientation
     }
 
-    private static func findOrientationInContainer(in data: Data, start: Int, end: Int) -> Int? {
+    private static func scanMoovForOrientation(
+        in data: Data,
+        start: Int,
+        end: Int
+    ) -> (cmt1: Int?, tkhd: Int?) {
+        var cmt1: Int?
+        var tkhd: Int?
+
         var offset = start
         while offset < end {
             guard let box = readBox(in: data, at: offset, limit: end) else { break }
             switch box.type {
+            case "CMT1":
+                if let c = parseTIFFOrientation(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    if cmt1 == nil || (c != 1 && cmt1 == 1) { cmt1 = c }
+                }
             case "uuid":
-                if let value = findOrientationInUUID(in: data, start: box.payloadStart, end: box.boxEnd) {
-                    return value
+                if let c = findCMT1Orientation(in: data, start: box.payloadStart + 16, end: box.boxEnd) {
+                    if cmt1 == nil || (c != 1 && cmt1 == 1) { cmt1 = c }
                 }
             case "udta":
-                if let value = findOrientationInContainer(in: data, start: box.payloadStart, end: box.boxEnd) {
-                    return value
+                let nested = scanMoovForOrientation(in: data, start: box.payloadStart, end: box.boxEnd)
+                if let c = nested.cmt1, (cmt1 == nil || (c != 1 && cmt1 == 1)) { cmt1 = c }
+                if tkhd == nil { tkhd = nested.tkhd }
+            case "meta":
+                // ISO-BMFF `meta` can be a FullBox (4-byte version/flags) or plain container
+                let childStart: Int
+                if box.payloadStart + 12 <= box.boxEnd,
+                   readBox(in: data, at: box.payloadStart + 4, limit: box.boxEnd) != nil {
+                    childStart = box.payloadStart + 4
+                } else {
+                    childStart = box.payloadStart
+                }
+                let nested = scanMoovForOrientation(in: data, start: childStart, end: box.boxEnd)
+                if let c = nested.cmt1, (cmt1 == nil || (c != 1 && cmt1 == 1)) { cmt1 = c }
+                if tkhd == nil { tkhd = nested.tkhd }
+            case "trak":
+                let nested = scanMoovForOrientation(in: data, start: box.payloadStart, end: box.boxEnd)
+                if let c = nested.cmt1, (cmt1 == nil || (c != 1 && cmt1 == 1)) { cmt1 = c }
+                if tkhd == nil { tkhd = nested.tkhd }
+            case "tkhd":
+                if tkhd == nil {
+                    tkhd = parseTkhdOrientation(in: data, start: box.payloadStart, end: box.boxEnd)
+                }
+            case "moov", "mdia", "minf", "stbl":
+                let nested = scanMoovForOrientation(in: data, start: box.payloadStart, end: box.boxEnd)
+                if let c = nested.cmt1, (cmt1 == nil || (c != 1 && cmt1 == 1)) { cmt1 = c }
+                if tkhd == nil { tkhd = nested.tkhd }
+            default:
+                break
+            }
+            if box.boxEnd <= offset { break }
+            offset = box.boxEnd
+        }
+
+        return (cmt1, tkhd)
+    }
+
+    private static func findCMT1Orientation(in data: Data, start: Int, end: Int) -> Int? {
+        guard start < end else { return nil }
+        var fallback: Int?
+        var offset = start
+        while offset < end {
+            guard let box = readBox(in: data, at: offset, limit: end) else { break }
+            switch box.type {
+            case "CMT1":
+                if let value = parseTIFFOrientation(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    if value != 1 { return value }
+                    fallback = value
+                }
+            case "uuid":
+                if let value = findCMT1Orientation(in: data, start: box.payloadStart + 16, end: box.boxEnd) {
+                    if value != 1 { return value }
+                    fallback = value
+                }
+            case "udta", "moov":
+                if let value = findCMT1Orientation(in: data, start: box.payloadStart, end: box.boxEnd) {
+                    if value != 1 { return value }
+                    fallback = value
+                }
+            case "meta":
+                let childStart = (box.payloadStart + 12 <= box.boxEnd &&
+                    readBox(in: data, at: box.payloadStart + 4, limit: box.boxEnd) != nil)
+                    ? box.payloadStart + 4 : box.payloadStart
+                if let value = findCMT1Orientation(in: data, start: childStart, end: box.boxEnd) {
+                    if value != 1 { return value }
+                    fallback = value
                 }
             default:
                 break
@@ -123,26 +223,38 @@ public enum CR3Container {
             if box.boxEnd <= offset { break }
             offset = box.boxEnd
         }
-        return nil
+        return fallback
     }
 
-    private static func findOrientationInUUID(in data: Data, start: Int, end: Int) -> Int? {
-        let childStart = start + 16
-        guard childStart < end else { return nil }
-        var offset = childStart
-        while offset < end {
-            guard let box = readBox(in: data, at: offset, limit: end) else { break }
-            if box.type == "CMT1" {
-                if let value = parseTIFFOrientation(in: data, start: box.payloadStart, end: box.boxEnd) {
-                    return value
-                }
-            } else if box.type == "uuid" {
-                if let value = findOrientationInUUID(in: data, start: box.payloadStart, end: box.boxEnd) {
-                    return value
-                }
-            }
-            if box.boxEnd <= offset { break }
-            offset = box.boxEnd
+    private static func parseTkhdOrientation(in data: Data, start: Int, end: Int) -> Int? {
+        guard start + 4 <= end else { return nil }
+        let version = data[start]
+        let matrixOffset: Int
+        if version == 0 {
+            matrixOffset = start + 40
+        } else if version == 1 {
+            matrixOffset = start + 52
+        } else {
+            return nil
+        }
+        guard matrixOffset + 36 <= end else { return nil }
+
+        let a = Int32(bitPattern: readUInt32BE(data, at: matrixOffset))
+        let b = Int32(bitPattern: readUInt32BE(data, at: matrixOffset + 4))
+        let c = Int32(bitPattern: readUInt32BE(data, at: matrixOffset + 12))
+        let d = Int32(bitPattern: readUInt32BE(data, at: matrixOffset + 16))
+
+        let one: Int32 = 0x0001_0000
+        let negOne: Int32 = -0x0001_0000
+
+        if a == 0 && b == one && c == negOne && d == 0 {
+            return 6 // 90° CW
+        }
+        if a == 0 && b == negOne && c == one && d == 0 {
+            return 8 // 90° CCW
+        }
+        if a == negOne && b == 0 && c == 0 && d == negOne {
+            return 3 // 180°
         }
         return nil
     }

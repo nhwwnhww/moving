@@ -32,7 +32,18 @@ public final class RawImageSource: @unchecked Sendable {
 
         let urlOrientation = MetadataExtractor.extractOrientation(fromURL: url)
         let cr3Orientation = (ext == "cr3") ? CR3Container.orientation(from: url) : nil
-        let resolvedOrientationInt = urlOrientation ?? cr3Orientation ?? 1
+        let resolvedOrientationInt: Int
+        if ext == "cr3" {
+            if let cr3 = cr3Orientation, cr3 != 1 {
+                resolvedOrientationInt = cr3
+            } else if let urlO = urlOrientation, urlO != 1 {
+                resolvedOrientationInt = urlO
+            } else {
+                resolvedOrientationInt = cr3Orientation ?? urlOrientation ?? 1
+            }
+        } else {
+            resolvedOrientationInt = urlOrientation ?? 1
+        }
         let resolvedOrientation = CGImagePropertyOrientation(rawValue: UInt32(resolvedOrientationInt)) ?? .up
         self.orientation = resolvedOrientation
 
@@ -72,12 +83,24 @@ public final class RawImageSource: @unchecked Sendable {
                 do {
                     jpegData = try CR3Container.extractLargestJPEG(from: url)
                 } catch {
-                    Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
+                    Self.logNativeDecodeFailure(
+                        step: failureStep,
+                        cameraModel: extractedMeta.cameraModel,
+                        urlOrientation: urlOrientation,
+                        cr3Orientation: cr3Orientation,
+                        resolvedOrientation: resolvedOrientationInt
+                    )
                     throw error
                 }
                 guard let jpegSource = CGImageSourceCreateWithData(jpegData as CFData, nil),
                       CGImageSourceGetCount(jpegSource) > 0 else {
-                    Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
+                    Self.logNativeDecodeFailure(
+                        step: failureStep,
+                        cameraModel: extractedMeta.cameraModel,
+                        urlOrientation: urlOrientation,
+                        cr3Orientation: cr3Orientation,
+                        resolvedOrientation: resolvedOrientationInt
+                    )
                     throw RawDecodeError.decodeFailed("Embedded CR3 preview could not be decoded")
                 }
 
@@ -97,13 +120,22 @@ public final class RawImageSource: @unchecked Sendable {
                 }
 
                 guard extractedMeta.pixelWidth > 0 && extractedMeta.pixelHeight > 0 else {
-                    Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
+                    Self.logNativeDecodeFailure(
+                        step: failureStep,
+                        cameraModel: extractedMeta.cameraModel,
+                        urlOrientation: urlOrientation,
+                        cr3Orientation: cr3Orientation,
+                        resolvedOrientation: resolvedOrientationInt
+                    )
                     throw RawDecodeError.decodeFailed("Embedded CR3 preview has invalid dimensions")
                 }
 
                 self.nativeDecodeFailureReason = Self.logNativeDecodeFailure(
                     step: failureStep,
-                    cameraModel: extractedMeta.cameraModel
+                    cameraModel: extractedMeta.cameraModel,
+                    urlOrientation: urlOrientation,
+                    cr3Orientation: cr3Orientation,
+                    resolvedOrientation: resolvedOrientationInt
                 )
                 self.mode = .embeddedPreview
                 self.asShotTemperature = nil
@@ -128,7 +160,10 @@ public final class RawImageSource: @unchecked Sendable {
                 }
                 self.nativeDecodeFailureReason = Self.logNativeDecodeFailure(
                     step: failureStep,
-                    cameraModel: extractedMeta.cameraModel
+                    cameraModel: extractedMeta.cameraModel,
+                    urlOrientation: urlOrientation,
+                    cr3Orientation: cr3Orientation,
+                    resolvedOrientation: resolvedOrientationInt
                 )
                 self.mode = .embeddedPreview
                 self.asShotTemperature = nil
@@ -138,7 +173,13 @@ public final class RawImageSource: @unchecked Sendable {
                 return
             }
 
-            Self.logNativeDecodeFailure(step: failureStep, cameraModel: extractedMeta.cameraModel)
+            Self.logNativeDecodeFailure(
+                step: failureStep,
+                cameraModel: extractedMeta.cameraModel,
+                urlOrientation: urlOrientation,
+                cr3Orientation: cr3Orientation,
+                resolvedOrientation: resolvedOrientationInt
+            )
             throw RawDecodeError.decodeFailed("Camera RAW format '\(ext)' is not supported by macOS RAW engine and has no embedded preview")
         }
 
@@ -163,10 +204,18 @@ public final class RawImageSource: @unchecked Sendable {
     }
 
     @discardableResult
-    private static func logNativeDecodeFailure(step: String, cameraModel: String?) -> String {
+    private static func logNativeDecodeFailure(
+        step: String,
+        cameraModel: String?,
+        urlOrientation: Int?,
+        cr3Orientation: Int?,
+        resolvedOrientation: Int
+    ) -> String {
         let modelLabel = cameraModel ?? "unknown"
         let inSupported = cameraModel.map { SupportedFormats.nativeRAWSupported(cameraModel: $0) } ?? false
-        let reason = "\(step) (cameraModel=\(modelLabel), inSupportedCameraModels=\(inSupported))"
+        let urlLabel = urlOrientation.map(String.init) ?? "nil"
+        let cr3Label = cr3Orientation.map(String.init) ?? "nil"
+        let reason = "\(step) (cameraModel=\(modelLabel), inSupportedCameraModels=\(inSupported), urlOrientation=\(urlLabel), cr3Orientation=\(cr3Label), resolvedOrientation=\(resolvedOrientation))"
         NSLog("RawLab: native RAW decode failed: %@", reason)
         return reason
     }
@@ -222,7 +271,7 @@ public final class RawImageSource: @unchecked Sendable {
                       let result = Self.createThumbnailInfo(from: cgSource, maxPixelSize: nil) {
                 let sourceOwnOrientation = MetadataExtractor.extractOrientation(fromSource: cgSource) ?? 1
                 let decoded = CIImage(cgImage: result.image)
-                if !result.transformApplied && sourceOwnOrientation == 1 && orientation != .up {
+                if sourceOwnOrientation == 1 && orientation != .up {
                     image = decoded.oriented(orientation)
                 } else if !result.transformApplied && sourceOwnOrientation != 1,
                           let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(sourceOwnOrientation)) {
@@ -276,8 +325,11 @@ public final class RawImageSource: @unchecked Sendable {
         if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
            let result = Self.createThumbnailInfo(from: source, maxPixelSize: maxPixelSize) {
             let sourceOwnOrientation = MetadataExtractor.extractOrientation(fromSource: source) ?? 1
-            if !result.transformApplied && sourceOwnOrientation == 1 && orientation != .up {
-                return CGImageOrientationHelper.oriented(result.image, orientation: orientation)
+            if sourceOwnOrientation == 1 && orientation != .up {
+                let needsAxisSwap = (5...8).contains(Int(orientation.rawValue))
+                if !needsAxisSwap || result.image.width >= result.image.height {
+                    return CGImageOrientationHelper.oriented(result.image, orientation: orientation)
+                }
             }
             if !result.transformApplied && sourceOwnOrientation != 1,
                let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(sourceOwnOrientation)) {
