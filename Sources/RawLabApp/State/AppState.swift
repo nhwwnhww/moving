@@ -17,13 +17,37 @@ final class ZoomController: ObservableObject {
 @MainActor
 final class AppState: ObservableObject {
     @Published var photos: [PhotoItem] = []
-    @Published var activePhotoID: URL?
-    @Published var selectedPhotoIDs: Set<URL> = []
+    @Published var activePhotoID: UUID? {
+        didSet {
+            if !isRestoringCatalog && oldValue != activePhotoID {
+                scheduleCatalogSave()
+            }
+        }
+    }
+    @Published var selectedPhotoIDs: Set<UUID> = []
 
     @Published var activeModule: AppModule = .library
-    @Published var thumbnailSize: Double = 180
-    @Published var flagFilter: FlagFilter = .all
-    @Published var minimumRating: Int = 0
+    @Published var thumbnailSize: Double = 180 {
+        didSet {
+            if !isRestoringCatalog && abs(oldValue - thumbnailSize) > 0.5 {
+                scheduleCatalogSave()
+            }
+        }
+    }
+    @Published var flagFilter: FlagFilter = .all {
+        didSet {
+            if !isRestoringCatalog && oldValue != flagFilter {
+                scheduleCatalogSave()
+            }
+        }
+    }
+    @Published var minimumRating: Int = 0 {
+        didSet {
+            if !isRestoringCatalog && oldValue != minimumRating {
+                scheduleCatalogSave()
+            }
+        }
+    }
 
     @Published var isCropToolActive: Bool = false {
         didSet {
@@ -86,6 +110,8 @@ final class AppState: ObservableObject {
     @Published var statusMessage: String?
 
     private static let workspaceDefaultsKey = "RawLab.workspaceDirectoryPath"
+    private static let workspaceBookmarkDefaultsKey = "RawLab.workspaceDirectoryBookmark"
+    private var workspaceSecurityScopedURL: URL?
     private var pendingImportURLs: [URL]?
     private var pendingOpenImportPanel: Bool = false
 
@@ -117,7 +143,7 @@ final class AppState: ObservableObject {
     }
 
     private struct FullQualityKey: Equatable {
-        let photoID: URL
+        let photoID: UUID
         let settings: EditSettings
         let showBeforeAfter: Bool
     }
@@ -132,22 +158,42 @@ final class AppState: ObservableObject {
     private var fullQualityRenderedKey: FullQualityKey?
     private var renderGeneration: UInt64 = 0
     private var lastHistogramTime: CFAbsoluteTime = 0
-    private var sidecarSaveTasks: [URL: Task<Void, Never>] = [:]
+    private var sidecarSaveTasks: [UUID: Task<Void, Never>] = [:]
+    private var catalogSaveTask: Task<Void, Never>?
+    private var isRestoringCatalog: Bool = false
     private var statusClearTask: Task<Void, Never>?
     private var loadingQueueTask: Task<Void, Never>?
 
     init() {
-        if let savedPath = UserDefaults.standard.string(forKey: Self.workspaceDefaultsKey) {
+        var resolvedDir: URL?
+        if let bookmark = UserDefaults.standard.data(forKey: Self.workspaceBookmarkDefaultsKey),
+           let resolved = CatalogStore.resolveBookmark(bookmark) {
+            if resolved.isSecurityScoped, resolved.url.startAccessingSecurityScopedResource() {
+                self.workspaceSecurityScopedURL = resolved.url
+            }
+            resolvedDir = resolved.url
+        } else if let savedPath = UserDefaults.standard.string(forKey: Self.workspaceDefaultsKey) {
+            resolvedDir = URL(fileURLWithPath: savedPath, isDirectory: true)
+        }
+
+        if let url = resolvedDir {
             var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: savedPath, isDirectory: &isDir), isDir.boolValue {
-                let url = URL(fileURLWithPath: savedPath, isDirectory: true)
-                self.workspaceDirectory = url
-                SidecarStore.storageDirectory = url
-            } else {
-                UserDefaults.standard.removeObject(forKey: Self.workspaceDefaultsKey)
-                SidecarStore.storageDirectory = nil
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                let standardized = url.standardizedFileURL
+                self.workspaceDirectory = standardized
+                SidecarStore.storageDirectory = standardized
+                loadCatalog(from: standardized)
+                return
             }
         }
+
+        UserDefaults.standard.removeObject(forKey: Self.workspaceDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.workspaceBookmarkDefaultsKey)
+        SidecarStore.storageDirectory = nil
+    }
+
+    deinit {
+        workspaceSecurityScopedURL?.stopAccessingSecurityScopedResource()
     }
 
     var hasValidWorkspaceDirectory: Bool {
@@ -323,11 +369,127 @@ final class AppState: ObservableObject {
 
     func setWorkspaceDirectory(_ url: URL) throws {
         let standardized = url.standardizedFileURL
-        try SidecarStore.prepareStorageDirectory(standardized)
+        try CatalogStore.prepareCatalogDirectory(standardized)
+
+        if let oldScoped = workspaceSecurityScopedURL, oldScoped != standardized {
+            oldScoped.stopAccessingSecurityScopedResource()
+            workspaceSecurityScopedURL = nil
+        }
+
         SidecarStore.storageDirectory = standardized
         workspaceDirectory = standardized
         UserDefaults.standard.set(standardized.path, forKey: Self.workspaceDefaultsKey)
-        showToast("Data folder: \(standardized.lastPathComponent)")
+        if let bookmark = CatalogStore.createBookmark(for: standardized) {
+            UserDefaults.standard.set(bookmark, forKey: Self.workspaceBookmarkDefaultsKey)
+        }
+        loadCatalog(from: standardized)
+    }
+
+    func loadCatalog(from directory: URL) {
+        catalogSaveTask?.cancel()
+        catalogSaveTask = nil
+        for (_, task) in sidecarSaveTasks {
+            task.cancel()
+        }
+        sidecarSaveTasks.removeAll()
+        cancelRenders()
+        resetZoom()
+        showBeforeAfter = false
+        fullQualityRenderedKey = nil
+        renderedImage = nil
+        renderedImageSize = .zero
+        histogram = nil
+        isCropToolActive = false
+
+        isRestoringCatalog = true
+        defer { isRestoringCatalog = false }
+
+        do {
+            if let doc = try CatalogStore.load(from: directory) {
+                flagFilter = FlagFilter(rawValue: doc.filterState.flagFilter) ?? .all
+                minimumRating = max(0, min(5, doc.filterState.minimumRating))
+                thumbnailSize = max(120, min(340, doc.filterState.thumbnailSize))
+
+                let fm = FileManager.default
+                var restoredItems: [PhotoItem] = []
+                restoredItems.reserveCapacity(doc.photos.count)
+                var seenPaths = Set<String>()
+
+                for var record in doc.photos {
+                    var resolvedURL = URL(fileURLWithPath: record.originalPath).standardizedFileURL
+                    var scopedURL: URL?
+
+                    if let bookmark = record.bookmarkData,
+                       let resolved = CatalogStore.resolveBookmark(bookmark) {
+                        if resolved.isSecurityScoped && resolved.url.startAccessingSecurityScopedResource() {
+                            scopedURL = resolved.url
+                        }
+                        resolvedURL = resolved.url.standardizedFileURL
+                        if resolved.isStale, fm.fileExists(atPath: resolvedURL.path),
+                           let refreshed = CatalogStore.createBookmark(for: resolvedURL) {
+                            record.bookmarkData = refreshed
+                        }
+                    }
+
+                    let stdPath = resolvedURL.path
+                    guard !seenPaths.contains(stdPath) else { continue }
+                    seenPaths.insert(stdPath)
+
+                    let exists = fm.fileExists(atPath: stdPath)
+                    let item = PhotoItem(
+                        record: record,
+                        resolvedURL: resolvedURL,
+                        isMissing: !exists,
+                        securityScopedURL: scopedURL
+                    )
+                    item.thumbnail = CatalogStore.loadThumbnail(for: item.id, in: directory)
+                    restoredItems.append(item)
+                }
+
+                photos = restoredItems
+                if let savedActive = doc.activePhotoID,
+                   restoredItems.contains(where: { $0.id == savedActive }) {
+                    activePhotoID = savedActive
+                } else {
+                    activePhotoID = restoredItems.first?.id
+                }
+                if let activePhotoID {
+                    selectedPhotoIDs = [activePhotoID]
+                } else {
+                    selectedPhotoIDs = []
+                }
+
+                if activeModule == .develop && activePhotoID != nil {
+                    scheduleRender(immediatePreview: true)
+                }
+                if !restoredItems.isEmpty {
+                    loadItemsInBackground(restoredItems)
+                }
+
+                let missingCount = restoredItems.filter(\.isMissing).count
+                if restoredItems.isEmpty {
+                    showToast("Opened empty catalog: \(directory.lastPathComponent)")
+                } else if missingCount > 0 {
+                    showToast("Restored \(restoredItems.count) photo(s) (\(missingCount) missing)")
+                } else {
+                    showToast("Restored \(restoredItems.count) photo(s) from \(directory.lastPathComponent)")
+                }
+            } else {
+                photos = []
+                activePhotoID = nil
+                selectedPhotoIDs = []
+                flagFilter = .all
+                minimumRating = 0
+                thumbnailSize = 180
+                try? CatalogStore.save(CatalogDocument(), to: directory)
+                showToast("Initialized catalog in \(directory.lastPathComponent)")
+            }
+        } catch {
+            photos = []
+            activePhotoID = nil
+            selectedPhotoIDs = []
+            showToast("Failed to load catalog: \(error.localizedDescription)")
+        }
     }
 
     func completeWorkspaceSetup(with url: URL) throws {
@@ -417,26 +579,43 @@ final class AppState: ObservableObject {
         isImporting = true
 
         Task {
-            let discoveredURLs = await Task.detached(priority: .userInitiated) {
-                Self.discoverSupportedFiles(from: urls)
+            let discoveredEntries: [(url: URL, bookmark: Data?)] = await Task.detached(priority: .userInitiated) {
+                Self.discoverSupportedFiles(from: urls).map { fileURL in
+                    let standardized = fileURL.standardizedFileURL
+                    return (standardized, CatalogStore.createBookmark(for: standardized))
+                }
             }.value
 
-            let existingByID = Dictionary(uniqueKeysWithValues: photos.map { ($0.id, $0) })
-            var newlyAdded: [PhotoItem] = []
-            var reimported: [PhotoItem] = []
+            var existingByPath: [String: PhotoItem] = [:]
+            for item in photos {
+                existingByPath[item.url.standardizedFileURL.path] = item
+            }
 
-            for url in discoveredURLs {
-                let standardized = url.standardizedFileURL
-                if let existing = existingByID[standardized] {
-                    if !reimported.contains(where: { $0.id == standardized }) {
-                        existing.thumbnail = nil
-                        existing.source = nil
-                        existing.pipeline = nil
-                        existing.loadError = nil
-                        reimported.append(existing)
+            var newlyAdded: [PhotoItem] = []
+            var relinkedMissing: [PhotoItem] = []
+            var skippedDuplicates = 0
+            var seenBatchPaths = Set<String>()
+
+            for entry in discoveredEntries {
+                let path = entry.url.path
+                guard !seenBatchPaths.contains(path) else { continue }
+                seenBatchPaths.insert(path)
+
+                if let existing = existingByPath[path] {
+                    if existing.isMissing {
+                        existing.updateOriginalLocation(
+                            url: entry.url,
+                            bookmarkData: entry.bookmark ?? existing.bookmarkData,
+                            securityScopedURL: nil
+                        )
+                        relinkedMissing.append(existing)
+                    } else {
+                        skippedDuplicates += 1
                     }
-                } else if !newlyAdded.contains(where: { $0.id == standardized }) {
-                    newlyAdded.append(PhotoItem(url: standardized))
+                } else {
+                    let item = PhotoItem(url: entry.url, bookmarkData: entry.bookmark)
+                    newlyAdded.append(item)
+                    existingByPath[path] = item
                 }
             }
 
@@ -448,19 +627,55 @@ final class AppState: ObservableObject {
                 }
             }
 
-            let itemsToLoad = newlyAdded + reimported
+            let itemsToLoad = newlyAdded + relinkedMissing
+            if !itemsToLoad.isEmpty {
+                scheduleCatalogSave()
+                loadItemsInBackground(itemsToLoad)
+            }
+
             if !newlyAdded.isEmpty {
-                showToast("Imported \(newlyAdded.count) photo\(newlyAdded.count == 1 ? "" : "s")")
-                loadItemsInBackground(itemsToLoad)
-            } else if !reimported.isEmpty {
-                showToast("Reloaded \(reimported.count) photo\(reimported.count == 1 ? "" : "s")")
-                loadItemsInBackground(itemsToLoad)
-            } else if discoveredURLs.isEmpty {
+                let dupNote = skippedDuplicates > 0 ? " (\(skippedDuplicates) duplicate skipped)" : ""
+                showToast("Imported \(newlyAdded.count) photo\(newlyAdded.count == 1 ? "" : "s")\(dupNote)")
+            } else if !relinkedMissing.isEmpty {
+                showToast("Relinked \(relinkedMissing.count) photo\(relinkedMissing.count == 1 ? "" : "s")")
+            } else if skippedDuplicates > 0 {
+                showToast("Already in catalog (\(skippedDuplicates) skipped)")
+            } else if discoveredEntries.isEmpty {
                 showToast("No supported image files found")
             }
 
             isImporting = false
         }
+    }
+
+    func relocateMissingPhoto(_ item: PhotoItem) {
+        let panel = NSOpenPanel()
+        panel.title = "Locate Original Photo \"\(item.filename)\""
+        panel.prompt = "Locate"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        let parentDir = item.url.deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: parentDir.path) {
+            panel.directoryURL = parentDir
+        }
+
+        guard panel.runModal() == .OK, let selectedURL = panel.url else { return }
+        let standardized = selectedURL.standardizedFileURL
+        guard SupportedFormats.isSupported(standardized) else {
+            showToast("Unsupported image format: \(standardized.pathExtension)")
+            return
+        }
+
+        let newBookmark = CatalogStore.createBookmark(for: standardized)
+        item.updateOriginalLocation(url: standardized, bookmarkData: newBookmark, securityScopedURL: nil)
+        item.thumbnail = nil
+        scheduleCatalogSave()
+        loadItemsInBackground([item])
+        if item.id == activePhotoID && activeModule == .develop {
+            scheduleRender(immediatePreview: true)
+        }
+        showToast("Relocated: \(item.filename)")
     }
 
     private nonisolated static func discoverSupportedFiles(from inputURLs: [URL]) -> [URL] {
@@ -518,8 +733,38 @@ final class AppState: ObservableObject {
 
     private func loadSingleItemMetadataAndThumbnail(_ item: PhotoItem) async {
         let url = item.url
+        let photoID = item.id
+        let workspaceDir = workspaceDirectory
+        let existingThumb = item.thumbnail
 
-        async let thumbTask = ThumbnailService.thumbnail(for: url, maxPixelSize: 480)
+        let diskThumb: CGImage? = if existingThumb == nil, let workspaceDir {
+            await Task.detached(priority: .userInitiated) {
+                CatalogStore.loadThumbnail(for: photoID, in: workspaceDir)
+            }.value
+        } else {
+            existingThumb
+        }
+
+        if item.thumbnail == nil, let diskThumb {
+            item.thumbnail = diskThumb
+        }
+
+        let fileExists = FileManager.default.fileExists(atPath: url.path)
+        guard fileExists else {
+            item.isMissing = true
+            item.source = nil
+            item.pipeline = nil
+            item.loadError = nil
+            return
+        }
+
+        item.isMissing = false
+        let needsThumbnailGeneration = (diskThumb == nil)
+
+        async let thumbTask: CGImage? = needsThumbnailGeneration
+            ? ThumbnailService.thumbnail(for: url, maxPixelSize: 480)
+            : diskThumb
+
         async let sourceAndSidecarTask: (RawImageSource?, SidecarDocument?, String?) = Task.detached(priority: .utility) {
             let sidecar = SidecarStore.load(for: url)
             do {
@@ -533,8 +778,17 @@ final class AppState: ObservableObject {
         let thumb = await thumbTask
         let (src, sidecar, errorMessage) = await sourceAndSidecarTask
 
-        item.thumbnail = thumb
-        if let sidecar, item.history.count == 1 && item.settings.isDefault {
+        if let thumb {
+            item.thumbnail = thumb
+            if needsThumbnailGeneration, let workspaceDir {
+                Task.detached(priority: .utility) {
+                    try? CatalogStore.saveThumbnail(thumb, for: photoID, in: workspaceDir)
+                }
+            }
+        }
+
+        let isPristine = (item.history.count == 1 && item.settings.isDefault && item.rating == 0 && item.flag == .none)
+        if let sidecar, isPristine {
             item.applyLoadedSidecar(sidecar)
         }
         if let src {
@@ -546,6 +800,8 @@ final class AppState: ObservableObject {
             item.loadError = errorMessage
         }
 
+        scheduleCatalogSave()
+
         if item.id == activePhotoID && activeModule == .develop {
             scheduleRender(immediatePreview: true)
         }
@@ -556,6 +812,14 @@ final class AppState: ObservableObject {
             return pipeline
         }
         let url = item.url
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            item.isMissing = true
+            item.source = nil
+            item.pipeline = nil
+            return nil
+        }
+
+        item.isMissing = false
         let result: (RawImageSource?, SidecarDocument?, String?) = await Task.detached(priority: .userInitiated) {
             let sidecar = SidecarStore.load(for: url)
             do {
@@ -566,7 +830,8 @@ final class AppState: ObservableObject {
             }
         }.value
 
-        if let sidecar = result.1, item.history.count == 1 && item.settings.isDefault {
+        let isPristine = (item.history.count == 1 && item.settings.isDefault && item.rating == 0 && item.flag == .none)
+        if let sidecar = result.1, isPristine {
             item.applyLoadedSidecar(sidecar)
         }
         if let src = result.0 {
@@ -958,9 +1223,13 @@ final class AppState: ObservableObject {
             cancelPendingDelete()
             return
         }
+        let dir = workspaceDirectory
         for target in targets {
-            sidecarSaveTasks[target.url]?.cancel()
-            sidecarSaveTasks.removeValue(forKey: target.url)
+            sidecarSaveTasks[target.id]?.cancel()
+            sidecarSaveTasks.removeValue(forKey: target.id)
+            if let dir {
+                CatalogStore.deleteThumbnail(for: target.id, in: dir)
+            }
         }
         finalizeRemoval(of: targets)
         cancelPendingDelete()
@@ -974,20 +1243,26 @@ final class AppState: ObservableObject {
         }
 
         let fm = FileManager.default
+        let dir = workspaceDirectory
         var trashed: [PhotoItem] = []
         var firstError: String?
 
         for target in targets {
-            sidecarSaveTasks[target.url]?.cancel()
-            sidecarSaveTasks.removeValue(forKey: target.url)
+            sidecarSaveTasks[target.id]?.cancel()
+            sidecarSaveTasks.removeValue(forKey: target.id)
 
             do {
-                try fm.trashItem(at: target.url, resultingItemURL: nil)
+                if fm.fileExists(atPath: target.url.path) {
+                    try fm.trashItem(at: target.url, resultingItemURL: nil)
+                }
                 trashed.append(target)
 
                 let sidecarURL = SidecarStore.sidecarURL(for: target.url)
                 if fm.fileExists(atPath: sidecarURL.path) {
                     try? fm.trashItem(at: sidecarURL, resultingItemURL: nil)
+                }
+                if let dir {
+                    CatalogStore.deleteThumbnail(for: target.id, in: dir)
                 }
             } catch {
                 if firstError == nil {
@@ -1016,7 +1291,7 @@ final class AppState: ObservableObject {
         let targetIDs = Set(targets.map(\.id))
         let currentList = filteredPhotos
 
-        var nextActiveID: URL? = activePhotoID
+        var nextActiveID: UUID? = activePhotoID
         let activeWasRemoved = activePhotoID.map { targetIDs.contains($0) } ?? false
 
         if activeWasRemoved {
@@ -1064,15 +1339,49 @@ final class AppState: ObservableObject {
                 selectedPhotoIDs = [first.id]
             }
         }
+        scheduleCatalogSave()
     }
 
-    // MARK: - Sidecar Autosave
+    // MARK: - Catalog & Sidecar Autosave
+
+    private func makeCatalogSnapshot() -> CatalogDocument {
+        CatalogDocument(
+            version: 1,
+            updatedAt: Date(),
+            filterState: CatalogFilterState(
+                flagFilter: flagFilter.rawValue,
+                minimumRating: minimumRating,
+                thumbnailSize: thumbnailSize
+            ),
+            activePhotoID: activePhotoID,
+            photos: photos.map { $0.toCatalogRecord() }
+        )
+    }
+
+    private func scheduleCatalogSave() {
+        guard !isRestoringCatalog, hasValidWorkspaceDirectory, let dir = workspaceDirectory else { return }
+        catalogSaveTask?.cancel()
+        catalogSaveTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            let snapshot = self.makeCatalogSnapshot()
+            await Task.detached(priority: .utility) {
+                try? CatalogStore.save(snapshot, to: dir)
+            }.value
+        }
+    }
 
     private func scheduleSidecarSave(for item: PhotoItem) {
+        scheduleCatalogSave()
         guard hasValidWorkspaceDirectory, SidecarStore.storageDirectory != nil else { return }
+        let itemID = item.id
         let url = item.url
-        sidecarSaveTasks[url]?.cancel()
-        sidecarSaveTasks[url] = Task { [weak self, weak item] in
+        sidecarSaveTasks[itemID]?.cancel()
+        sidecarSaveTasks[itemID] = Task { [weak self, weak item] in
             do {
                 try await Task.sleep(for: .milliseconds(500))
             } catch {
@@ -1083,7 +1392,7 @@ final class AppState: ObservableObject {
             await Task.detached(priority: .utility) {
                 try? SidecarStore.save(doc, for: url)
             }.value
-            self?.sidecarSaveTasks.removeValue(forKey: url)
+            self?.sidecarSaveTasks.removeValue(forKey: itemID)
         }
     }
 

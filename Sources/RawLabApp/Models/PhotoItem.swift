@@ -28,8 +28,11 @@ struct EditHistoryEntry: Identifiable, Equatable {
 
 @MainActor
 final class PhotoItem: ObservableObject, Identifiable {
-    let id: URL
-    let url: URL
+    let id: UUID
+    @Published var url: URL
+    var bookmarkData: Data?
+    let importedAt: Date
+    private var securityScopedURL: URL?
 
     var filename: String { url.lastPathComponent }
 
@@ -37,6 +40,7 @@ final class PhotoItem: ObservableObject, Identifiable {
     @Published var metadata: PhotoMetadata?
     @Published var source: RawImageSource?
     @Published var loadError: String?
+    @Published var isMissing: Bool = false
 
     @Published var settings: EditSettings
     @Published var rating: Int
@@ -48,10 +52,17 @@ final class PhotoItem: ObservableObject, Identifiable {
     /// Reused per-photo so EditPipeline's internal decode cache remains intact across edits.
     var pipeline: EditPipeline?
 
-    init(url: URL) {
+    init(
+        id: UUID = UUID(),
+        url: URL,
+        bookmarkData: Data? = nil,
+        importedAt: Date = Date()
+    ) {
         let standardized = url.standardizedFileURL
-        self.id = standardized
+        self.id = id
         self.url = standardized
+        self.bookmarkData = bookmarkData
+        self.importedAt = importedAt
         self.settings = .default
         self.rating = 0
         self.flag = .none
@@ -59,6 +70,32 @@ final class PhotoItem: ObservableObject, Identifiable {
             EditHistoryEntry(label: "Import", settings: .default, timestamp: Date())
         ]
         self.historyIndex = 0
+    }
+
+    init(
+        record: CatalogPhotoRecord,
+        resolvedURL: URL,
+        isMissing: Bool,
+        securityScopedURL: URL?
+    ) {
+        self.id = record.id
+        self.url = resolvedURL.standardizedFileURL
+        self.bookmarkData = record.bookmarkData
+        self.importedAt = record.importedAt
+        self.securityScopedURL = securityScopedURL
+        self.isMissing = isMissing
+        self.metadata = record.metadata?.toPhotoMetadata()
+        self.settings = record.settings
+        self.rating = max(0, min(5, record.rating))
+        self.flag = record.flag
+        self.history = [
+            EditHistoryEntry(label: "Opened", settings: record.settings, timestamp: Date())
+        ]
+        self.historyIndex = 0
+    }
+
+    deinit {
+        securityScopedURL?.stopAccessingSecurityScopedResource()
     }
 
     var canUndo: Bool { historyIndex > 0 }
@@ -72,6 +109,33 @@ final class PhotoItem: ObservableObject, Identifiable {
         doc.rating = rating
         doc.flag = flag
         return doc
+    }
+
+    func updateOriginalLocation(url newURL: URL, bookmarkData newBookmark: Data?, securityScopedURL newScoped: URL?) {
+        if let oldScoped = securityScopedURL, oldScoped != newScoped {
+            oldScoped.stopAccessingSecurityScopedResource()
+        }
+        self.url = newURL.standardizedFileURL
+        self.bookmarkData = newBookmark
+        self.securityScopedURL = newScoped
+        self.isMissing = false
+        self.source = nil
+        self.pipeline = nil
+        self.loadError = nil
+    }
+
+    func toCatalogRecord() -> CatalogPhotoRecord {
+        CatalogPhotoRecord(
+            id: id,
+            originalPath: url.standardizedFileURL.path,
+            bookmarkData: bookmarkData,
+            filename: filename,
+            importedAt: importedAt,
+            metadata: metadata.map { CatalogMetadata(from: $0) },
+            rating: rating,
+            flag: flag,
+            settings: settings
+        )
     }
 
     func applyLoadedSidecar(_ doc: SidecarDocument) {

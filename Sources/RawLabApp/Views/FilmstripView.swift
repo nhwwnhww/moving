@@ -30,6 +30,9 @@ struct FilmstripView: View {
                             },
                             onRequestMoveToTrash: { targets in
                                 appState.requestDeletePhotos(targets)
+                            },
+                            onLocateOriginal: { target in
+                                appState.relocateMissingPhoto(target)
                             }
                         )
                         .id(photo.id)
@@ -66,6 +69,7 @@ private struct FilmstripItemView: View {
     let contextTargets: () -> [PhotoItem]
     let onRemoveFromLibrary: ([PhotoItem]) -> Void
     let onRequestMoveToTrash: ([PhotoItem]) -> Void
+    let onLocateOriginal: (PhotoItem) -> Void
 
     var body: some View {
         VStack(spacing: 2) {
@@ -77,23 +81,31 @@ private struct FilmstripItemView: View {
                         .resizable()
                         .scaledToFit()
                         .padding(3)
+                        .opacity(photo.isMissing ? 0.5 : 1.0)
                 } else {
-                    Image(systemName: "photo")
+                    Image(systemName: photo.isMissing ? "questionmark.folder" : "photo")
                         .font(.system(size: 16))
-                        .foregroundColor(Color(white: 0.4))
+                        .foregroundColor(photo.isMissing ? .orange : Color(white: 0.4))
                 }
 
-                if photo.flag == .pick {
-                    Image(systemName: "flag.fill")
-                        .font(.system(size: 8))
-                        .foregroundColor(.green)
-                        .padding(3)
-                } else if photo.flag == .reject {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(.red)
-                        .padding(3)
+                HStack {
+                    if photo.flag == .pick {
+                        Image(systemName: "flag.fill")
+                            .font(.system(size: 8))
+                            .foregroundColor(.green)
+                    } else if photo.flag == .reject {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(.red)
+                    }
+                    Spacer()
+                    if photo.isMissing {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9))
+                            .foregroundColor(.orange)
+                    }
                 }
+                .padding(3)
             }
             .frame(width: 66, height: 66)
             .clipped()
@@ -131,15 +143,24 @@ private struct FilmstripItemView: View {
         .contextMenu {
             let targets = contextTargets()
             let count = targets.count
+            if photo.isMissing {
+                Button("Locate Original…") {
+                    onLocateOriginal(photo)
+                }
+                Divider()
+            }
             Button("Remove from Library\(count > 1 ? " (\(count))" : "")") {
                 onRemoveFromLibrary(targets)
             }
             Button("Move to Trash…\(count > 1 ? " (\(count))" : "")", role: .destructive) {
                 onRequestMoveToTrash(targets)
             }
-            Divider()
-            Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting(targets.map(\.url))
+            let onlineURLs = targets.filter { !$0.isMissing }.map(\.url)
+            if !onlineURLs.isEmpty {
+                Divider()
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting(onlineURLs)
+                }
             }
         }
     }

@@ -67,7 +67,40 @@ struct DevelopView: View {
                     let canvasSize = geo.size
 
                     ZStack {
-                        if let cgImage = appState.renderedImage {
+                        if photo.isMissing {
+                            ZStack {
+                                if let cached = photo.thumbnail {
+                                    Image(decorative: cached, scale: 1.0, orientation: .up)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .padding(24)
+                                        .opacity(0.32)
+                                }
+                                VStack(spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 30))
+                                        .foregroundColor(.orange)
+                                    Text("Original File Missing (Offline)")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text(photo.url.path)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(Color(white: 0.7))
+                                        .multilineTextAlignment(.center)
+                                        .lineLimit(2)
+                                        .padding(.horizontal, 24)
+                                    Button("Locate Original…") {
+                                        appState.relocateMissingPhoto(photo)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                .padding(20)
+                                .background(Color.black.opacity(0.75))
+                                .cornerRadius(10)
+                            }
+                            .frame(width: canvasSize.width, height: canvasSize.height)
+                        } else if let cgImage = appState.renderedImage {
                             let imgW = CGFloat(cgImage.width)
                             let imgH = CGFloat(cgImage.height)
                             let fitted = fittedRect(

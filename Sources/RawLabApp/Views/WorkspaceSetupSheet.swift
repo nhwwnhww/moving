@@ -34,7 +34,7 @@ struct WorkspaceSetupSheet: View {
                 }
             }
 
-            Text("RawLab stores non-destructive JSON edit settings (`Sidecars/`) and temporary cache (`Cache/`) inside a dedicated folder, never writing `.rawlab.json` files beside your RAW photos.")
+            Text("RawLab maintains a lightweight `catalog.json` index and `Cache/` thumbnails inside a dedicated folder, never copying or modifying your original RAW files.")
                 .font(.system(size: 12))
                 .foregroundColor(Color(white: 0.78))
                 .fixedSize(horizontal: false, vertical: true)

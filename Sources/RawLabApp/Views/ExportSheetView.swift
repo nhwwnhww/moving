@@ -184,6 +184,12 @@ struct ExportSheetView: View {
                 if Task.isCancelled { break }
                 currentFilename = item.filename
 
+                if item.isMissing {
+                    exportErrors.append("\(item.filename): Original file is missing (offline)")
+                    completedCount += 1
+                    continue
+                }
+
                 if item.source == nil {
                     _ = await appState.ensureSourceLoaded(for: item)
                 }

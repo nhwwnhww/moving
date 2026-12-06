@@ -224,6 +224,9 @@ struct LibraryView: View {
                         },
                         onRequestMoveToTrash: { targets in
                             appState.requestDeletePhotos(targets)
+                        },
+                        onLocateOriginal: { target in
+                            appState.relocateMissingPhoto(target)
                         }
                     )
                 }
@@ -245,6 +248,7 @@ struct LibraryThumbnailCell: View {
     let contextTargets: () -> [PhotoItem]
     let onRemoveFromLibrary: ([PhotoItem]) -> Void
     let onRequestMoveToTrash: ([PhotoItem]) -> Void
+    let onLocateOriginal: (PhotoItem) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -256,6 +260,16 @@ struct LibraryThumbnailCell: View {
                         .resizable()
                         .scaledToFit()
                         .padding(6)
+                        .opacity(photo.isMissing ? 0.55 : 1.0)
+                } else if photo.isMissing {
+                    VStack(spacing: 4) {
+                        Image(systemName: "questionmark.folder")
+                            .font(.system(size: 20))
+                            .foregroundColor(.orange)
+                        Text("Original Missing")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(white: 0.7))
+                    }
                 } else if photo.loadError != nil {
                     VStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle")
@@ -280,6 +294,16 @@ struct LibraryThumbnailCell: View {
 
                         Spacer()
 
+                        if photo.isMissing {
+                            Label("Missing", systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.orange)
+                                .cornerRadius(4)
+                                .help("Original file missing at \(photo.url.path)")
+                        }
                         if photo.isEdited {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.system(size: 9, weight: .bold))
@@ -355,15 +379,24 @@ struct LibraryThumbnailCell: View {
         .contextMenu {
             let targets = contextTargets()
             let count = targets.count
+            if photo.isMissing {
+                Button("Locate Original…") {
+                    onLocateOriginal(photo)
+                }
+                Divider()
+            }
             Button("Remove from Library\(count > 1 ? " (\(count))" : "")") {
                 onRemoveFromLibrary(targets)
             }
             Button("Move to Trash…\(count > 1 ? " (\(count))" : "")", role: .destructive) {
                 onRequestMoveToTrash(targets)
             }
-            Divider()
-            Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting(targets.map(\.url))
+            let onlineURLs = targets.filter { !$0.isMissing }.map(\.url)
+            if !onlineURLs.isEmpty {
+                Divider()
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting(onlineURLs)
+                }
             }
         }
     }
