@@ -245,6 +245,9 @@ extension EditSettings {
         if old.crop != new.crop {
             changes.append("Crop & Rotate")
         }
+        if old.masks != new.masks {
+            changes.append(describeMaskDelta(from: old.masks, to: new.masks))
+        }
 
         if changes.isEmpty {
             return "Edit Settings"
@@ -255,5 +258,27 @@ extension EditSettings {
         } else {
             return "\(changes[0]) +\(changes.count - 1)"
         }
+    }
+
+    private static func describeMaskDelta(from old: [MaskLayer], to new: [MaskLayer]) -> String {
+        if new.count > old.count, let added = new.last {
+            return "Add Mask: \(added.name)"
+        }
+        if new.count < old.count {
+            return "Delete Mask"
+        }
+        for (o, n) in zip(old, new) where o != n {
+            if o.isInverted != n.isInverted { return "Invert Mask: \(n.name)" }
+            if o.isEnabled != n.isEnabled { return n.isEnabled ? "Show Mask: \(n.name)" : "Hide Mask: \(n.name)" }
+            if o.name != n.name { return "Rename Mask: \(n.name)" }
+            if abs(o.feather - n.feather) > 1e-4 { return String(format: "Mask Feather %.0f", n.feather) }
+            if abs(o.opacity - n.opacity) > 1e-4 { return String(format: "Mask Opacity %.0f%%", n.opacity) }
+            if n.adjustments.isDefault && !o.adjustments.isDefault { return "Reset Mask: \(n.name)" }
+            if o.adjustments.exposure != n.adjustments.exposure {
+                return String(format: "Mask %@ (Exposure %+.2f)", n.name, n.adjustments.exposure)
+            }
+            return "Edit Mask: \(n.name)"
+        }
+        return "Edit Masks"
     }
 }

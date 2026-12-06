@@ -201,6 +201,20 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
                     return true
                 }
                 return false
+            case "w":
+                if hasShift && appState.activeModule == .develop {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        appState.toggleMaskingMode()
+                    }
+                    return true
+                }
+                return false
+            case "o":
+                if !hasShift && appState.activeModule == .develop {
+                    appState.toggleMaskOverlay()
+                    return true
+                }
+                return false
             case "0":
                 appState.setRating(0, allowAutoAdvance: true)
                 return true

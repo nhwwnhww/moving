@@ -35,6 +35,17 @@ struct DevelopView: View {
                         isCropToolActive: $appState.isCropToolActive,
                         showShadowClipping: $appState.showShadowClipping,
                         showHighlightClipping: $appState.showHighlightClipping,
+                        isMaskingMode: $appState.isMaskingMode,
+                        selectedMaskID: $appState.selectedMaskID,
+                        hoveredMaskID: $appState.hoveredMaskID,
+                        showMaskOverlay: $appState.showMaskOverlay,
+                        isGeneratingMask: appState.isGeneratingMask,
+                        onCreateMask: { kind in
+                            appState.createMask(kind: kind)
+                        },
+                        onMasksMutated: { label in
+                            appState.commitMaskDiscreteChange(label: label)
+                        },
                         onEditingChanged: { editing in
                             appState.onEditingChanged(editing)
                         }
@@ -117,6 +128,7 @@ struct DevelopView: View {
 
                             let activeTile: AppState.ViewportTile? = {
                                 guard !appState.isCropToolActive,
+                                      appState.activeRubylithMask == nil,
                                       !(appState.showShadowClipping || appState.showHighlightClipping),
                                       appState.needsFullQuality,
                                       let tile = appState.viewportTile,

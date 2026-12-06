@@ -38,7 +38,7 @@ public final class EditPipeline: @unchecked Sendable {
     /// Final, cropped, display-ready image.
     public func render(_ settings: EditSettings, quality: RenderQuality) throws -> CIImage {
         let uncropped = try renderUncropped(settings, quality: quality)
-        return applyCropRect(uncropped, crop: settings.crop)
+        return Self.applyCropRect(uncropped, crop: settings.crop)
     }
 
     /// Full pipeline including geometry (quarterTurns, flip, straighten) except normalized crop rect.
@@ -80,8 +80,11 @@ public final class EditPipeline: @unchecked Sendable {
         // Grain
         image = applyGrain(image, amount: settings.grainAmount)
 
+        // Local AI Masks (applied in upright pre-crop coordinates)
+        image = applyMasks(image, masks: settings.masks, scaleFactor: decodeOptions.scaleFactor)
+
         // Geometry (quarterTurns, flip, straighten)
-        image = applyPreCropGeometry(image, crop: settings.crop)
+        image = Self.applyPreCropGeometry(image, crop: settings.crop)
 
         return image
     }
@@ -404,9 +407,96 @@ public final class EditPipeline: @unchecked Sendable {
         return blend.outputImage?.cropped(to: extent) ?? image
     }
 
+    // MARK: - Local AI Masks
+
+    private func applyMasks(_ image: CIImage, masks: [MaskLayer], scaleFactor: Double) -> CIImage {
+        guard !masks.isEmpty else { return image }
+        let extent = image.extent
+        guard !extent.isEmpty else { return image }
+
+        var current = image
+        for mask in masks {
+            guard mask.isEnabled,
+                  !mask.adjustments.isDefault,
+                  mask.opacity > 0.001,
+                  let rawMask = MaskStore.loadMaskCIImage(forKey: mask.maskCacheKey) else {
+                continue
+            }
+
+            let preparedMask = MaskOverlayRenderer.preparedMask(
+                rawMask,
+                targetExtent: extent,
+                isInverted: mask.isInverted,
+                feather: mask.feather,
+                opacity: mask.opacity,
+                scaleFactor: scaleFactor
+            )
+
+            let adjusted = applyLocalAdjustments(
+                to: current,
+                adjustments: mask.adjustments,
+                scaleFactor: scaleFactor
+            )
+
+            guard let blend = CIFilter(name: "CIBlendWithMask") else { continue }
+            blend.setValue(adjusted, forKey: kCIInputImageKey)
+            blend.setValue(current, forKey: kCIInputBackgroundImageKey)
+            blend.setValue(preparedMask, forKey: kCIInputMaskImageKey)
+            if let out = blend.outputImage {
+                current = out.cropped(to: extent)
+            }
+        }
+        return current
+    }
+
+    private func applyLocalAdjustments(
+        to image: CIImage,
+        adjustments: LocalAdjustments,
+        scaleFactor: Double
+    ) -> CIImage {
+        var current = image
+        let extent = current.extent
+
+        if abs(adjustments.temperature) > 1e-3 || abs(adjustments.tint) > 1e-3,
+           let wb = CIFilter(name: "CITemperatureAndTint") {
+            let targetTemp = 6500.0 + adjustments.temperature * 25.0
+            let targetTint = adjustments.tint * 0.8
+            wb.setValue(current, forKey: kCIInputImageKey)
+            wb.setValue(CIVector(x: targetTemp, y: targetTint), forKey: "inputNeutral")
+            wb.setValue(CIVector(x: 6500.0, y: 0.0), forKey: "inputTargetNeutral")
+            if let out = wb.outputImage {
+                current = out.cropped(to: extent)
+            }
+        }
+
+        if abs(adjustments.exposure) > 1e-6,
+           let exp = CIFilter(name: "CIExposureAdjust") {
+            exp.setValue(current, forKey: kCIInputImageKey)
+            exp.setValue(adjustments.exposure, forKey: kCIInputEVKey)
+            if let out = exp.outputImage {
+                current = out.cropped(to: extent)
+            }
+        }
+
+        var localSettings = EditSettings.default
+        localSettings.highlights = adjustments.highlights
+        localSettings.shadows = adjustments.shadows
+        localSettings.contrast = adjustments.contrast
+        localSettings.whites = adjustments.whites
+        localSettings.blacks = adjustments.blacks
+        localSettings.clarity = adjustments.clarity
+        localSettings.saturation = adjustments.saturation
+
+        current = applyHighlightsAndShadows(current, settings: localSettings)
+        current = applyCombinedToneLUT(current, settings: localSettings)
+        current = applyPresence(current, settings: localSettings, scaleFactor: scaleFactor)
+        current = applyColorAdjustments(current, settings: localSettings)
+        return current
+    }
+
     // MARK: - Geometry
 
-    private func applyPreCropGeometry(_ image: CIImage, crop: CropSettings) -> CIImage {
+    internal static func applyPreCropGeometry(_ image: CIImage, crop: CropSettings) -> CIImage {
         guard crop.hasTransformGeometry else {
             return image
         }
@@ -479,7 +569,7 @@ public final class EditPipeline: @unchecked Sendable {
         return current
     }
 
-    private func applyCropRect(_ image: CIImage, crop: CropSettings) -> CIImage {
+    internal static func applyCropRect(_ image: CIImage, crop: CropSettings) -> CIImage {
         guard !crop.isIdentityRect else {
             return image
         }

@@ -104,20 +104,52 @@ final class AppState: ObservableObject {
     @Published var showShadowClipping: Bool = false {
         didSet {
             if oldValue != showShadowClipping {
-                refreshClippingOverlay()
+                refreshDisplayOverlay()
             }
         }
     }
     @Published var showHighlightClipping: Bool = false {
         didSet {
             if oldValue != showHighlightClipping {
-                refreshClippingOverlay()
+                refreshDisplayOverlay()
             }
         }
     }
     @Published var areSidebarsHidden: Bool = false
     @Published var isFullscreenPreview: Bool = false
     @Published var autoAdvanceEnabled: Bool = false
+    @Published var isMaskingMode: Bool = false {
+        didSet {
+            if oldValue != isMaskingMode {
+                if isMaskingMode && selectedMaskID == nil {
+                    selectedMaskID = activePhoto?.settings.masks.first?.id
+                }
+                refreshDisplayOverlay()
+            }
+        }
+    }
+    @Published var selectedMaskID: UUID? {
+        didSet {
+            if oldValue != selectedMaskID {
+                refreshDisplayOverlay()
+            }
+        }
+    }
+    @Published var hoveredMaskID: UUID? {
+        didSet {
+            if oldValue != hoveredMaskID {
+                refreshDisplayOverlay()
+            }
+        }
+    }
+    @Published var showMaskOverlay: Bool = false {
+        didSet {
+            if oldValue != showMaskOverlay {
+                refreshDisplayOverlay()
+            }
+        }
+    }
+    @Published var isGeneratingMask: Bool = false
 
     @Published var copiedSettings: EditSettings?
     @Published var isExportSheetPresented: Bool = false
@@ -145,21 +177,45 @@ final class AppState: ObservableObject {
 
     @Published var renderedImage: CGImage? {
         didSet {
-            if showShadowClipping || showHighlightClipping {
-                refreshClippingOverlay()
-            } else if clippingRenderedImage != nil {
-                clippingRenderedImage = nil
+            if activeRubylithMask != nil || showShadowClipping || showHighlightClipping {
+                refreshDisplayOverlay()
+            } else if overlayRenderedImage != nil {
+                overlayRenderedImage = nil
             }
         }
     }
-    @Published var clippingRenderedImage: CGImage?
+    @Published var overlayRenderedImage: CGImage?
     @Published var renderedImageSize: CGSize = .zero
     @Published var viewportTile: ViewportTile?
     @Published var isRendering: Bool = false
     @Published var histogram: Histogram?
 
+    var activeRubylithMask: MaskLayer? {
+        guard activeModule == .develop,
+              !isCropToolActive,
+              !showBeforeAfter,
+              !isDraggingSlider,
+              let photo = activePhoto else {
+            return nil
+        }
+        if let hid = hoveredMaskID,
+           let hovered = photo.settings.masks.first(where: { $0.id == hid }) {
+            return hovered
+        }
+        if showMaskOverlay {
+            if let sid = selectedMaskID,
+               let selected = photo.settings.masks.first(where: { $0.id == sid }) {
+                return selected
+            }
+            return photo.settings.masks.first(where: \.isEnabled) ?? photo.settings.masks.first
+        }
+        return nil
+    }
+
     var displayedCanvasImage: CGImage? {
-        (showShadowClipping || showHighlightClipping) ? (clippingRenderedImage ?? renderedImage) : renderedImage
+        (activeRubylithMask != nil || showShadowClipping || showHighlightClipping)
+            ? (overlayRenderedImage ?? renderedImage)
+            : renderedImage
     }
 
     // Canvas geometry updated from DevelopView
@@ -209,7 +265,8 @@ final class AppState: ObservableObject {
     private var fullRenderTask: Task<Void, Never>?
     private var panRefineTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
-    private var clippingTask: Task<Void, Never>?
+    private var overlayTask: Task<Void, Never>?
+    private var maskGenerationTask: Task<Void, Never>?
     private var fullQualityRenderedKey: FullQualityKey?
     private var renderGeneration: UInt64 = 0
     private var lastHistogramTime: CFAbsoluteTime = 0
@@ -485,16 +542,24 @@ final class AppState: ObservableObject {
             task.cancel()
         }
         sidecarSaveTasks.removeAll()
+        maskGenerationTask?.cancel()
+        maskGenerationTask = nil
+        isGeneratingMask = false
         cancelRenders()
         clearAllLRUCaches()
         resetZoom()
         showBeforeAfter = false
         fullQualityRenderedKey = nil
         viewportTile = nil
+        overlayRenderedImage = nil
         renderedImage = nil
         renderedImageSize = .zero
         histogram = nil
         isCropToolActive = false
+        selectedMaskID = nil
+        hoveredMaskID = nil
+        showMaskOverlay = false
+        isMaskingMode = false
 
         isRestoringCatalog = true
         defer { isRestoringCatalog = false }
@@ -1007,7 +1072,9 @@ final class AppState: ObservableObject {
         } else {
             isCropToolActive = false
             isFullscreenPreview = false
-            clippingRenderedImage = nil
+            hoveredMaskID = nil
+            showMaskOverlay = false
+            overlayRenderedImage = nil
             resetZoom()
             cancelRenders()
         }
@@ -1053,6 +1120,9 @@ final class AppState: ObservableObject {
         showBeforeAfter = false
         fullQualityRenderedKey = nil
         viewportTile = nil
+        hoveredMaskID = nil
+        showMaskOverlay = false
+        selectedMaskID = activePhoto?.settings.masks.first?.id
         if activeModule == .develop {
             histogram = nil
             if let photo = activePhoto {
@@ -1066,6 +1136,120 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Rating, Flag & Creator Quick Modes
+
+    func toggleMaskingMode() {
+        guard activeModule == .develop else { return }
+        isMaskingMode.toggle()
+        if isMaskingMode && areSidebarsHidden {
+            areSidebarsHidden = false
+        }
+        if isMaskingMode {
+            if let photo = activePhoto,
+               selectedMaskID == nil || !photo.settings.masks.contains(where: { $0.id == selectedMaskID }) {
+                selectedMaskID = photo.settings.masks.first?.id
+            }
+        }
+    }
+
+    func toggleMaskOverlay() {
+        guard activeModule == .develop else { return }
+        showMaskOverlay.toggle()
+        if let photo = activePhoto, !photo.settings.masks.isEmpty {
+            showToast(showMaskOverlay ? "Mask Overlay: On" : "Mask Overlay: Off")
+        } else {
+            showToast("Mask Overlay: \(showMaskOverlay ? "On" : "Off")")
+        }
+    }
+
+    func createMask(kind: MaskKind) {
+        guard activeModule == .develop, let photo = activePhoto, !photo.isMissing else {
+            showToast("Select an online photo in Develop to create a mask")
+            return
+        }
+        guard !isGeneratingMask else { return }
+
+        maskGenerationTask?.cancel()
+        isGeneratingMask = true
+        isMaskingMode = true
+        if areSidebarsHidden { areSidebarsHidden = false }
+
+        let targetPhotoID = photo.id
+        let workspaceDir = self.workspaceDirectory
+        let existingCount = photo.settings.masks.filter { $0.kind == kind }.count
+        let layerName = existingCount == 0 ? kind.defaultName : "\(kind.defaultName) \(existingCount + 1)"
+
+        maskGenerationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isGeneratingMask = false }
+
+            guard let pipeline = await self.ensureSourceLoaded(for: photo) else {
+                self.showToast("Unable to load photo for mask generation")
+                return
+            }
+            guard !Task.isCancelled else { return }
+
+            let guideCG: CGImage? = await Task.detached(priority: .userInitiated) {
+                if let uncroppedCI = try? pipeline.renderUncropped(.default, quality: .preview(maxPixelSize: 1600)),
+                   let renderedGuide = RenderContext.shared.makeCGImage(uncroppedCI) {
+                    return renderedGuide
+                }
+                return pipeline.source.embeddedPreview(maxPixelSize: 1600)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            guard let guideCG else {
+                self.showToast("Could not prepare guide image for AI masking")
+                return
+            }
+
+            do {
+                let cacheKey = try await MaskGenerator.generateMask(
+                    kind: kind,
+                    photoID: targetPhotoID,
+                    guideImage: guideCG,
+                    baseDirectory: workspaceDir
+                )
+                guard !Task.isCancelled,
+                      let currentTarget = self.photos.first(where: { $0.id == targetPhotoID }) else {
+                    return
+                }
+                let layer = MaskLayer(
+                    name: layerName,
+                    kind: kind,
+                    maskCacheKey: cacheKey,
+                    isEnabled: true,
+                    isInverted: (kind == .background)
+                )
+                currentTarget.settings.masks.append(layer)
+                currentTarget.recordHistory(label: "Add Mask: \(layer.name)", newSettings: currentTarget.settings)
+                if self.activePhotoID == targetPhotoID {
+                    self.selectedMaskID = layer.id
+                    self.scheduleRender(immediatePreview: true)
+                    self.refreshDisplayOverlay()
+                }
+                self.scheduleSidecarSave(for: currentTarget)
+                self.scheduleCatalogSave()
+                self.objectWillChange.send()
+                self.showToast("Created \(layer.name) mask")
+            } catch is CancellationError {
+                return
+            } catch {
+                self.showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    func commitMaskDiscreteChange(label: String) {
+        guard let photo = activePhoto else { return }
+        photo.recordHistory(label: label, newSettings: photo.settings)
+        objectWillChange.send()
+        scheduleSidecarSave(for: photo)
+        scheduleCatalogSave()
+        if activeModule == .develop {
+            scheduleRender(immediatePreview: true)
+            refreshDisplayOverlay()
+        }
+    }
 
     func toggleClippingOverlay() {
         guard activeModule == .develop else { return }
@@ -1085,37 +1269,60 @@ final class AppState: ObservableObject {
         showToast(autoAdvanceEnabled ? "Auto-Advance: On" : "Auto-Advance: Off")
     }
 
-    func refreshClippingOverlay() {
-        clippingTask?.cancel()
-        clippingTask = nil
+    func refreshDisplayOverlay() {
+        overlayTask?.cancel()
+        overlayTask = nil
+
+        let rubylithMask = activeRubylithMask
         let showHL = showHighlightClipping
         let showSH = showShadowClipping
-        guard showHL || showSH,
+
+        guard (rubylithMask != nil || showHL || showSH),
               activeModule == .develop,
-              let base = renderedImage else {
-            clippingRenderedImage = nil
+              let base = renderedImage,
+              let photo = activePhoto else {
+            overlayRenderedImage = nil
             return
         }
-        let photoID = activePhotoID
+
+        let photoID = photo.id
+        let crop = photo.settings.crop
         let gen = renderGeneration
-        clippingTask = Task { [weak self] in
-            let overlaid = await Task.detached(priority: .userInitiated) {
-                ClippingOverlayRenderer.apply(
-                    to: base,
-                    showHighlights: showHL,
-                    showShadows: showSH
-                )
+        let workspaceDir = workspaceDirectory
+
+        overlayTask = Task { [weak self] in
+            let overlaid = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                var current = base
+                if let rubylithMask {
+                    if let red = MaskOverlayRenderer.applyRubylith(
+                        to: current,
+                        mask: rubylithMask,
+                        crop: crop,
+                        baseDirectory: workspaceDir
+                    ) {
+                        current = red
+                    }
+                }
+                if showHL || showSH {
+                    if let clip = ClippingOverlayRenderer.apply(
+                        to: current,
+                        showHighlights: showHL,
+                        showShadows: showSH
+                    ) {
+                        current = clip
+                    }
+                }
+                return current
             }.value
+
             guard let self,
                   !Task.isCancelled,
                   self.activeModule == .develop,
                   self.activePhotoID == photoID,
-                  self.renderGeneration == gen,
-                  self.showHighlightClipping == showHL,
-                  self.showShadowClipping == showSH else {
+                  self.renderGeneration == gen else {
                 return
             }
-            self.clippingRenderedImage = overlaid
+            self.overlayRenderedImage = overlaid
         }
     }
 
@@ -1230,6 +1437,7 @@ final class AppState: ObservableObject {
             if dragBaselineSettings == nil {
                 dragBaselineSettings = photo.settings
             }
+            refreshDisplayOverlay()
         } else {
             isDraggingSlider = false
             let baseline = dragBaselineSettings ?? photo.history[photo.historyIndex].settings
@@ -1240,6 +1448,7 @@ final class AppState: ObservableObject {
                 scheduleSidecarSave(for: photo)
                 objectWillChange.send()
             }
+            refreshDisplayOverlay()
             if activeModule == .develop {
                 scheduleRender(immediatePreview: true)
             }
@@ -1249,8 +1458,14 @@ final class AppState: ObservableObject {
     func undo() {
         guard let photo = activePhoto else { return }
         if photo.undo() {
+            if let sid = selectedMaskID, !photo.settings.masks.contains(where: { $0.id == sid }) {
+                selectedMaskID = photo.settings.masks.first?.id
+            } else if selectedMaskID == nil {
+                selectedMaskID = photo.settings.masks.first?.id
+            }
             objectWillChange.send()
             scheduleRender(immediatePreview: true)
+            refreshDisplayOverlay()
             scheduleSidecarSave(for: photo)
             showToast("Undo: \(photo.history[photo.historyIndex].label)")
         }
@@ -1259,8 +1474,14 @@ final class AppState: ObservableObject {
     func redo() {
         guard let photo = activePhoto else { return }
         if photo.redo() {
+            if let sid = selectedMaskID, !photo.settings.masks.contains(where: { $0.id == sid }) {
+                selectedMaskID = photo.settings.masks.first?.id
+            } else if selectedMaskID == nil {
+                selectedMaskID = photo.settings.masks.first?.id
+            }
             objectWillChange.send()
             scheduleRender(immediatePreview: true)
+            refreshDisplayOverlay()
             scheduleSidecarSave(for: photo)
             showToast("Redo: \(photo.history[photo.historyIndex].label)")
         }
@@ -1269,8 +1490,14 @@ final class AppState: ObservableObject {
     func jumpToHistory(index: Int) {
         guard let photo = activePhoto else { return }
         if photo.jumpToHistory(index: index) {
+            if let sid = selectedMaskID, !photo.settings.masks.contains(where: { $0.id == sid }) {
+                selectedMaskID = photo.settings.masks.first?.id
+            } else if selectedMaskID == nil {
+                selectedMaskID = photo.settings.masks.first?.id
+            }
             objectWillChange.send()
             scheduleRender(immediatePreview: true)
+            refreshDisplayOverlay()
             scheduleSidecarSave(for: photo)
         }
     }
@@ -1417,7 +1644,10 @@ final class AppState: ObservableObject {
             sidecarSaveTasks.removeValue(forKey: target.id)
             if let dir {
                 CatalogStore.deleteThumbnail(for: target.id, in: dir)
+                PreviewPyramidStore.deletePreviews(for: target.id, in: dir)
+                MaskStore.deleteMasks(for: target.id, in: dir)
             }
+            removeFromLRUCaches(photoID: target.id)
         }
         finalizeRemoval(of: targets)
         cancelPendingDelete()
@@ -1452,6 +1682,7 @@ final class AppState: ObservableObject {
                 if let dir {
                     CatalogStore.deleteThumbnail(for: target.id, in: dir)
                     PreviewPyramidStore.deletePreviews(for: target.id, in: dir)
+                    MaskStore.deleteMasks(for: target.id, in: dir)
                 }
                 removeFromLRUCaches(photoID: target.id)
             } catch {
@@ -1611,8 +1842,8 @@ final class AppState: ObservableObject {
         fullRenderTask = nil
         panRefineTask?.cancel()
         panRefineTask = nil
-        clippingTask?.cancel()
-        clippingTask = nil
+        overlayTask?.cancel()
+        overlayTask = nil
         cancelPrefetch()
         isRendering = false
     }

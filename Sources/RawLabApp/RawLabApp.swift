@@ -137,6 +137,14 @@ struct RawLabApp: App {
                     appState.isFullscreenPreview.toggle()
                 }
                 .disabled(appState.activeModule != .develop)
+                Button("Toggle Masking Panel (Shift+W)") {
+                    appState.toggleMaskingMode()
+                }
+                .disabled(appState.activeModule != .develop)
+                Button("Toggle Mask Overlay (O)") {
+                    appState.toggleMaskOverlay()
+                }
+                .disabled(appState.activeModule != .develop)
                 Button("Toggle Crop Tool") {
                     appState.isCropToolActive.toggle()
                 }

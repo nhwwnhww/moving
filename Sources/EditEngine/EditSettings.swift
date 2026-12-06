@@ -158,6 +158,7 @@ public struct EditSettings: Codable, Equatable, Sendable {
     public var vignetteAmount: Double = 0.0
     public var grainAmount: Double = 0.0
     public var crop: CropSettings = .none
+    public var masks: [MaskLayer] = []
 
     public init() {}
 
@@ -165,6 +166,46 @@ public struct EditSettings: Codable, Equatable, Sendable {
 
     public var isDefault: Bool {
         self == Self.default
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case temperature, tint, exposure, contrast
+        case highlights, shadows, whites, blacks
+        case texture, clarity, dehaze, vibrance, saturation
+        case toneCurve, hsl
+        case sharpening, luminanceNoiseReduction, colorNoiseReduction, lensCorrection
+        case vignetteAmount, grainAmount
+        case crop
+        case masks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.temperature = try c.decodeIfPresent(Double.self, forKey: .temperature)
+        self.tint = try c.decodeIfPresent(Double.self, forKey: .tint)
+        self.exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? 0.0
+        self.contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 0.0
+        self.highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? 0.0
+        self.shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? 0.0
+        self.whites = try c.decodeIfPresent(Double.self, forKey: .whites) ?? 0.0
+        self.blacks = try c.decodeIfPresent(Double.self, forKey: .blacks) ?? 0.0
+        self.texture = try c.decodeIfPresent(Double.self, forKey: .texture) ?? 0.0
+        self.clarity = try c.decodeIfPresent(Double.self, forKey: .clarity) ?? 0.0
+        self.dehaze = try c.decodeIfPresent(Double.self, forKey: .dehaze) ?? 0.0
+        self.vibrance = try c.decodeIfPresent(Double.self, forKey: .vibrance) ?? 0.0
+        self.saturation = try c.decodeIfPresent(Double.self, forKey: .saturation) ?? 0.0
+        self.toneCurve = try c.decodeIfPresent(ToneCurve.self, forKey: .toneCurve) ?? .linear
+        self.hsl = try c.decodeIfPresent(HSLAdjustments.self, forKey: .hsl) ?? HSLAdjustments()
+        self.sharpening = try c.decodeIfPresent(Double.self, forKey: .sharpening) ?? 40.0
+        self.luminanceNoiseReduction = try c.decodeIfPresent(Double.self, forKey: .luminanceNoiseReduction) ?? 0.0
+        self.colorNoiseReduction = try c.decodeIfPresent(Double.self, forKey: .colorNoiseReduction) ?? 25.0
+        self.lensCorrection = try c.decodeIfPresent(Bool.self, forKey: .lensCorrection) ?? true
+        self.vignetteAmount = try c.decodeIfPresent(Double.self, forKey: .vignetteAmount) ?? 0.0
+        self.grainAmount = try c.decodeIfPresent(Double.self, forKey: .grainAmount) ?? 0.0
+        self.crop = try c.decodeIfPresent(CropSettings.self, forKey: .crop) ?? .none
+        self.masks = try c.decodeIfPresent([MaskLayer].self, forKey: .masks) ?? []
     }
 }
 
