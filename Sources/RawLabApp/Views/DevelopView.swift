@@ -109,15 +109,27 @@ struct DevelopView: View {
                                 padding: 20
                             )
 
+                            let activeTile: AppState.ViewportTile? = {
+                                guard !appState.isCropToolActive,
+                                      appState.needsFullQuality,
+                                      let tile = appState.viewportTile,
+                                      tile.photoID == photo.id else {
+                                    return nil
+                                }
+                                return tile
+                            }()
+
                             DevelopCanvasImageView(
                                 cgImage: cgImage,
+                                viewportTile: activeTile,
                                 fitted: fitted,
                                 canvasSize: canvasSize,
                                 isCropToolActive: appState.isCropToolActive,
                                 zoomState: appState.zoomState,
                                 clampedPan: clampedPan,
                                 onToggleFitOr100: { appState.toggleFitOr100() },
-                                onResetZoom: { appState.resetZoom() }
+                                onResetZoom: { appState.resetZoom() },
+                                onPanEnded: { appState.scheduleViewportPanRefine() }
                             )
 
                             if appState.isCropToolActive && !appState.showBeforeAfter {
@@ -183,6 +195,7 @@ struct DevelopView: View {
                     )
                     .onAppear {
                         currentCanvasSize = canvasSize
+                        appState.canvasPointSize = canvasSize
                         appState.canvasPixelSize = CGSize(
                             width: canvasSize.width * scale,
                             height: canvasSize.height * scale
@@ -190,6 +203,7 @@ struct DevelopView: View {
                     }
                     .onChange(of: canvasSize) { _, newSize in
                         currentCanvasSize = newSize
+                        appState.canvasPointSize = newSize
                         appState.canvasPixelSize = CGSize(
                             width: newSize.width * scale,
                             height: newSize.height * scale
@@ -492,6 +506,7 @@ struct DevelopView: View {
         let clamped = clampedPan(next, displaySize: displaySize, canvasSize: canvasSize)
         zoom.panOffset = clamped
         zoom.dragStartPan = clamped
+        appState.scheduleViewportPanRefine(delayMilliseconds: 120)
     }
 
     private func handleSmartMagnify(at localPt: CGPoint, canvasSize: CGSize) {
@@ -527,6 +542,7 @@ struct DevelopView: View {
 
 private struct DevelopCanvasImageView: View {
     let cgImage: CGImage
+    let viewportTile: AppState.ViewportTile?
     let fitted: CGRect
     let canvasSize: CGSize
     let isCropToolActive: Bool
@@ -534,6 +550,7 @@ private struct DevelopCanvasImageView: View {
     let clampedPan: (CGSize, CGSize, CGSize) -> CGSize
     let onToggleFitOr100: () -> Void
     let onResetZoom: () -> Void
+    let onPanEnded: () -> Void
 
     var body: some View {
         let effectiveScale: CGFloat = isCropToolActive ? 1.0 : max(1.0, zoomState.zoomScale)
@@ -543,11 +560,28 @@ private struct DevelopCanvasImageView: View {
             : .zero
 
         ZStack {
-            Image(decorative: cgImage, scale: 1.0, orientation: .up)
-                .resizable()
-                .frame(width: fitted.width, height: fitted.height)
-                .scaleEffect(effectiveScale)
-                .offset(activePan)
+            ZStack(alignment: .topLeading) {
+                Image(decorative: cgImage, scale: 1.0, orientation: .up)
+                    .resizable()
+                    .frame(width: fitted.width, height: fitted.height)
+
+                if let tile = viewportTile {
+                    Image(decorative: tile.image, scale: 1.0, orientation: .up)
+                        .resizable()
+                        .frame(
+                            width: tile.normalizedRect.width * fitted.width,
+                            height: tile.normalizedRect.height * fitted.height
+                        )
+                        .offset(
+                            x: tile.normalizedRect.minX * fitted.width,
+                            y: tile.normalizedRect.minY * fitted.height
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(width: fitted.width, height: fitted.height)
+            .scaleEffect(effectiveScale)
+            .offset(activePan)
         }
         .frame(width: canvasSize.width, height: canvasSize.height)
         .clipped()
@@ -565,6 +599,7 @@ private struct DevelopCanvasImageView: View {
                 .onEnded { _ in
                     guard effectiveScale > 1.01 else { return }
                     zoomState.dragStartPan = zoomState.panOffset
+                    onPanEnded()
                 }
         )
         .onTapGesture {

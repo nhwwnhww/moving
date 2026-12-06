@@ -18,6 +18,23 @@ public final class EditPipeline: @unchecked Sendable {
         self.source = source
     }
 
+    /// Releases cached 1:1 full-resolution intermediates while keeping smaller preview caches intact.
+    public func evictFullResolutionCache() {
+        lock.lock()
+        cachedFullDecode = nil
+        lock.unlock()
+        source.evictFullResolutionCache()
+    }
+
+    /// Releases all decoded linear RAW caches on both the pipeline and underlying source.
+    public func evictAllDecodedCaches() {
+        lock.lock()
+        cachedPreviewDecode = nil
+        cachedFullDecode = nil
+        lock.unlock()
+        source.evictAllDecodedCaches()
+    }
+
     /// Final, cropped, display-ready image.
     public func render(_ settings: EditSettings, quality: RenderQuality) throws -> CIImage {
         let uncropped = try renderUncropped(settings, quality: quality)

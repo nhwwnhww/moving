@@ -32,9 +32,21 @@ public final class RenderContext: @unchecked Sendable {
         guard !extent.isEmpty, !extent.isInfinite else {
             return nil
         }
+        return makeCGImage(image, from: extent, colorSpace: colorSpace)
+    }
+
+    public func makeCGImage(
+        _ image: CIImage,
+        from rect: CGRect,
+        colorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+    ) -> CGImage? {
+        let target = rect.intersection(image.extent)
+        guard !target.isNull, !target.isEmpty, !target.isInfinite else {
+            return nil
+        }
         return ciContext.createCGImage(
             image,
-            from: extent,
+            from: target,
             format: .RGBA16,
             colorSpace: colorSpace
         )

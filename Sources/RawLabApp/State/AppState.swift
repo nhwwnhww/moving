@@ -82,6 +82,9 @@ final class AppState: ObservableObject {
                 } else if !newValue {
                     fullRenderTask?.cancel()
                     fullRenderTask = nil
+                    panRefineTask?.cancel()
+                    panRefineTask = nil
+                    viewportTile = nil
                     if !zoomState.isPinchingZoom && zoomState.zoomScale > 1.01 {
                         zoomState.zoomScale = 1.0
                         zoomState.panOffset = .zero
@@ -116,12 +119,21 @@ final class AppState: ObservableObject {
     private var pendingOpenImportPanel: Bool = false
 
     // Develop render outputs
+    struct ViewportTile {
+        let photoID: UUID
+        let fingerprint: String
+        let image: CGImage
+        let normalizedRect: CGRect
+    }
+
     @Published var renderedImage: CGImage?
     @Published var renderedImageSize: CGSize = .zero
+    @Published var viewportTile: ViewportTile?
     @Published var isRendering: Bool = false
     @Published var histogram: Histogram?
 
-    // Canvas geometry updated from DevelopCanvasView
+    // Canvas geometry updated from DevelopView
+    var canvasPointSize: CGSize = CGSize(width: 1200, height: 800)
     var canvasPixelSize: CGSize = CGSize(width: 1200, height: 800) {
         didSet {
             if abs(oldValue.width - canvasPixelSize.width) > 40 ||
@@ -148,6 +160,16 @@ final class AppState: ObservableObject {
         let showBeforeAfter: Bool
     }
 
+    private struct PreviewCacheKey: Hashable {
+        let photoID: UUID
+        let fingerprint: String
+    }
+
+    private let standardPreviewLRU = LRUCache<PreviewCacheKey, CGImage>(capacity: 10)
+    private let fullPreviewLRU = LRUCache<PreviewCacheKey, CGImage>(capacity: 4)
+    private let halfDecodeLRU = LRUCache<UUID, PhotoItem>(capacity: 8)
+    private let fullDecodeLRU = LRUCache<UUID, PhotoItem>(capacity: 4)
+
     private var dragBaselineSettings: EditSettings?
     private var isDraggingSlider: Bool = false
     private var pendingRenderRequest: PendingRenderRequest?
@@ -155,6 +177,8 @@ final class AppState: ObservableObject {
     private var previewLoopTask: Task<Void, Never>?
     private var previewLoopID: UUID?
     private var fullRenderTask: Task<Void, Never>?
+    private var panRefineTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
     private var fullQualityRenderedKey: FullQualityKey?
     private var renderGeneration: UInt64 = 0
     private var lastHistogramTime: CFAbsoluteTime = 0
@@ -212,7 +236,7 @@ final class AppState: ObservableObject {
         let canvasPtsH = max(1, canvasPixelSize.height / backingScale - 40)
 
         let imgSize: CGSize = {
-            if let native = activePhoto?.source?.nativeSize, native.width > 0, native.height > 0 {
+            if let native = effectiveNativeSize(for: activePhoto) {
                 let turns = ((activePhoto?.settings.crop.quarterTurns ?? 0) % 4 + 4) % 4
                 let oriented = (turns % 2 == 1) ? CGSize(width: native.height, height: native.width) : native
                 let rect = activePhoto?.settings.crop.rect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -262,6 +286,9 @@ final class AppState: ObservableObject {
     func resetZoom() {
         fullRenderTask?.cancel()
         fullRenderTask = nil
+        panRefineTask?.cancel()
+        panRefineTask = nil
+        viewportTile = nil
         zoomState.isPinchingZoom = false
         if zoomState.zoomScale != 1.0 {
             zoomState.zoomScale = 1.0
@@ -308,10 +335,45 @@ final class AppState: ObservableObject {
         zoomState.zoomScale = clamped
 
         if phaseEnded && clamped > 1.25 {
-            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 400)
+            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250)
         } else if !phaseEnded {
+            cancelPrefetch()
             fullRenderTask?.cancel()
             fullRenderTask = nil
+            panRefineTask?.cancel()
+            panRefineTask = nil
+        }
+    }
+
+    func scheduleViewportPanRefine(delayMilliseconds: Int = 90) {
+        guard activeModule == .develop,
+              !isCropToolActive,
+              !isDraggingSlider,
+              !isPinchingZoom,
+              needsFullQuality,
+              let photo = activePhoto else { return }
+
+        let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
+        let fullKey = FullQualityKey(
+            photoID: photo.id,
+            settings: effectiveSettings,
+            showBeforeAfter: showBeforeAfter
+        )
+        if fullQualityRenderedKey == fullKey && viewportTile == nil && renderedImage != nil {
+            return
+        }
+
+        panRefineTask?.cancel()
+        panRefineTask = Task { [weak self] in
+            if delayMilliseconds > 0 {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMilliseconds))
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.scheduleFullQualityRefine(immediate: true)
         }
     }
 
@@ -393,9 +455,11 @@ final class AppState: ObservableObject {
         }
         sidecarSaveTasks.removeAll()
         cancelRenders()
+        clearAllLRUCaches()
         resetZoom()
         showBeforeAfter = false
         fullQualityRenderedKey = nil
+        viewportTile = nil
         renderedImage = nil
         renderedImageSize = .zero
         histogram = nil
@@ -897,12 +961,16 @@ final class AppState: ObservableObject {
             resetZoom()
             showBeforeAfter = false
             fullQualityRenderedKey = nil
+            viewportTile = nil
             renderedImage = nil
             renderedImageSize = .zero
             histogram = nil
             if activePhotoID == nil, let first = filteredPhotos.first ?? photos.first {
                 activePhotoID = first.id
                 selectedPhotoIDs = [first.id]
+            }
+            if let photo = activePhoto {
+                presentImmediateCachedPreviewIfAvailable(for: photo)
             }
             scheduleRender(immediatePreview: true)
         } else {
@@ -951,10 +1019,15 @@ final class AppState: ObservableObject {
         resetZoom()
         showBeforeAfter = false
         fullQualityRenderedKey = nil
+        viewportTile = nil
         if activeModule == .develop {
-            renderedImage = nil
-            renderedImageSize = .zero
             histogram = nil
+            if let photo = activePhoto {
+                presentImmediateCachedPreviewIfAvailable(for: photo)
+            } else {
+                renderedImage = nil
+                renderedImageSize = .zero
+            }
             scheduleRender(immediatePreview: true)
         }
     }
@@ -1053,6 +1126,8 @@ final class AppState: ObservableObject {
         guard let photo = activePhoto else { return }
         if editing {
             isDraggingSlider = true
+            cancelPrefetch()
+            viewportTile = nil
             if dragBaselineSettings == nil {
                 dragBaselineSettings = photo.settings
             }
@@ -1263,7 +1338,9 @@ final class AppState: ObservableObject {
                 }
                 if let dir {
                     CatalogStore.deleteThumbnail(for: target.id, in: dir)
+                    PreviewPyramidStore.deletePreviews(for: target.id, in: dir)
                 }
+                removeFromLRUCaches(photoID: target.id)
             } catch {
                 if firstError == nil {
                     firstError = "\(target.filename): \(error.localizedDescription)"
@@ -1321,6 +1398,7 @@ final class AppState: ObservableObject {
             }
             if activePhotoID == nil {
                 fullQualityRenderedKey = nil
+                viewportTile = nil
                 renderedImage = nil
                 renderedImageSize = .zero
                 histogram = nil
@@ -1329,8 +1407,14 @@ final class AppState: ObservableObject {
                 showBeforeAfter = false
             } else if activeModule == .develop {
                 fullQualityRenderedKey = nil
-                renderedImage = nil
+                viewportTile = nil
                 histogram = nil
+                if let nextPhoto = activePhoto {
+                    presentImmediateCachedPreviewIfAvailable(for: nextPhoto)
+                } else {
+                    renderedImage = nil
+                    renderedImageSize = .zero
+                }
                 scheduleRender(immediatePreview: true)
             }
         } else if activePhotoID == nil, let first = filteredPhotos.first ?? photos.first {
@@ -1396,7 +1480,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Async Rendering Pipeline
+    // MARK: - Async Rendering Pipeline & Caches
+
+    func cancelPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+    }
 
     func cancelRenders() {
         renderGeneration &+= 1
@@ -1407,11 +1496,117 @@ final class AppState: ObservableObject {
         isPreviewRenderInFlight = false
         fullRenderTask?.cancel()
         fullRenderTask = nil
+        panRefineTask?.cancel()
+        panRefineTask = nil
+        cancelPrefetch()
         isRendering = false
     }
 
-    private func fittedLongEdge(for photo: PhotoItem, settings: EditSettings) -> Int {
+    private func clearAllLRUCaches() {
+        _ = standardPreviewLRU.removeAll()
+        _ = fullPreviewLRU.removeAll()
+        for (_, item) in halfDecodeLRU.removeAll() {
+            item.pipeline?.evictAllDecodedCaches()
+            item.source?.evictAllDecodedCaches()
+        }
+        for (_, item) in fullDecodeLRU.removeAll() {
+            item.pipeline?.evictFullResolutionCache()
+            item.source?.evictFullResolutionCache()
+        }
+    }
+
+    private func removeFromLRUCaches(photoID: UUID) {
+        _ = standardPreviewLRU.removeAll { $0.photoID == photoID }
+        _ = fullPreviewLRU.removeAll { $0.photoID == photoID }
+        if let half = halfDecodeLRU.remove(photoID) {
+            half.pipeline?.evictAllDecodedCaches()
+            half.source?.evictAllDecodedCaches()
+        }
+        if let full = fullDecodeLRU.remove(photoID) {
+            full.pipeline?.evictFullResolutionCache()
+            full.source?.evictFullResolutionCache()
+        }
+    }
+
+    private func touchHalfDecodeLRU(_ photo: PhotoItem) {
+        let evicted = halfDecodeLRU.set(photo.id, value: photo)
+        for (_, oldItem) in evicted where oldItem.id != photo.id {
+            oldItem.pipeline?.evictAllDecodedCaches()
+            oldItem.source?.evictAllDecodedCaches()
+        }
+    }
+
+    private func touchFullDecodeLRU(_ photo: PhotoItem) {
+        touchHalfDecodeLRU(photo)
+        let evicted = fullDecodeLRU.set(photo.id, value: photo)
+        for (_, oldItem) in evicted where oldItem.id != photo.id {
+            oldItem.pipeline?.evictFullResolutionCache()
+            oldItem.source?.evictFullResolutionCache()
+        }
+    }
+
+    private func effectiveNativeSize(for photo: PhotoItem?) -> CGSize? {
+        guard let photo else { return nil }
         if let native = photo.source?.nativeSize, native.width > 0, native.height > 0 {
+            return native
+        }
+        if let meta = photo.metadata, meta.pixelWidth > 0, meta.pixelHeight > 0 {
+            return CGSize(width: meta.pixelWidth, height: meta.pixelHeight)
+        }
+        return nil
+    }
+
+    private nonisolated static func fittedDisplaySize(
+        imageSize: CGSize,
+        canvasSize: CGSize,
+        padding: CGFloat
+    ) -> CGSize {
+        let availW = max(1, canvasSize.width - padding * 2)
+        let availH = max(1, canvasSize.height - padding * 2)
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return CGSize(width: availW, height: availH)
+        }
+        let scale = min(availW / imageSize.width, availH / imageSize.height)
+        return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+    }
+
+    private func presentImmediateCachedPreviewIfAvailable(for photo: PhotoItem) {
+        let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
+        let fingerprint = PreviewPyramidStore.settingsFingerprint(
+            effectiveSettings,
+            showBeforeAfter: showBeforeAfter
+        )
+        let key = PreviewCacheKey(photoID: photo.id, fingerprint: fingerprint)
+
+        if !isCropToolActive, let cachedFull = fullPreviewLRU.get(key) {
+            renderedImage = cachedFull
+            renderedImageSize = CGSize(width: cachedFull.width, height: cachedFull.height)
+            fullQualityRenderedKey = FullQualityKey(
+                photoID: photo.id,
+                settings: effectiveSettings,
+                showBeforeAfter: showBeforeAfter
+            )
+            return
+        }
+
+        if !isCropToolActive, let cachedStd = standardPreviewLRU.get(key) {
+            renderedImage = cachedStd
+            renderedImageSize = CGSize(width: cachedStd.width, height: cachedStd.height)
+            return
+        }
+
+        // Level 0 instant fallback so photo switches never flash a blank screen
+        if let thumb = photo.thumbnail {
+            renderedImage = thumb
+            renderedImageSize = CGSize(width: thumb.width, height: thumb.height)
+        } else {
+            renderedImage = nil
+            renderedImageSize = .zero
+        }
+    }
+
+    private func fittedLongEdge(for photo: PhotoItem, settings: EditSettings) -> Int {
+        if let native = effectiveNativeSize(for: photo) {
             let turns = ((settings.crop.quarterTurns % 4) + 4) % 4
             let oriented = (turns % 2 == 1)
                 ? CGSize(width: native.height, height: native.width)
@@ -1430,8 +1625,11 @@ final class AppState: ObservableObject {
     func scheduleRender(immediatePreview: Bool) {
         guard activeModule == .develop, let photo = activePhoto else { return }
 
+        cancelPrefetch()
         fullRenderTask?.cancel()
         fullRenderTask = nil
+        panRefineTask?.cancel()
+        panRefineTask = nil
         renderGeneration &+= 1
         let generation = renderGeneration
 
@@ -1480,6 +1678,89 @@ final class AppState: ObservableObject {
                     continue
                 }
 
+                let effectiveSettings = request.settings
+                let uncropped = request.uncropped
+                let maxPixelSize = request.maxPixelSize
+                let fingerprint = PreviewPyramidStore.settingsFingerprint(
+                    effectiveSettings,
+                    showBeforeAfter: self.showBeforeAfter
+                )
+                let cacheKey = PreviewCacheKey(photoID: request.photo.id, fingerprint: fingerprint)
+                let workspaceDir = self.workspaceDirectory
+                let shouldSaveDiskPreview = !request.isInteractiveDrag && !uncropped
+
+                // Fast Path 1: Memory LRU hit (skip RAW decode completely)
+                if !uncropped {
+                    if let cachedFull = self.fullPreviewLRU.get(cacheKey) {
+                        self.fullQualityRenderedKey = FullQualityKey(
+                            photoID: request.photo.id,
+                            settings: effectiveSettings,
+                            showBeforeAfter: self.showBeforeAfter
+                        )
+                        self.viewportTile = nil
+                        self.renderedImage = cachedFull
+                        self.renderedImageSize = CGSize(width: cachedFull.width, height: cachedFull.height)
+                        self.isRendering = false
+                        self.computeHistogramIfNeeded(from: cachedFull, photoID: request.photo.id, generation: request.generation)
+                        if request.photo.source == nil {
+                            Task { [weak self] in _ = await self?.ensureSourceLoaded(for: request.photo) }
+                        }
+                        if self.pendingRenderRequest == nil {
+                            self.scheduleLookaheadPrefetch(around: request.photo.id)
+                        }
+                        continue
+                    }
+
+                    if !request.isInteractiveDrag, let cachedStd = self.standardPreviewLRU.get(cacheKey) {
+                        self.fullQualityRenderedKey = nil
+                        self.viewportTile = nil
+                        self.renderedImage = cachedStd
+                        self.renderedImageSize = CGSize(width: cachedStd.width, height: cachedStd.height)
+                        self.isRendering = false
+                        self.computeHistogramIfNeeded(from: cachedStd, photoID: request.photo.id, generation: request.generation)
+                        if request.photo.source == nil {
+                            Task { [weak self] in _ = await self?.ensureSourceLoaded(for: request.photo) }
+                        }
+                        self.finishPreviewStep(request: request)
+                        continue
+                    }
+                }
+
+                // Fast Path 2: Disk Level 1 Standard preview hit
+                if !request.isInteractiveDrag, !uncropped, let workspaceDir {
+                    let photoID = request.photo.id
+                    let diskCG = await Task.detached(priority: .userInitiated) {
+                        PreviewPyramidStore.loadPreview(
+                            for: photoID,
+                            level: .standard,
+                            fingerprint: fingerprint,
+                            in: workspaceDir
+                        )
+                    }.value
+
+                    guard !Task.isCancelled,
+                          self.previewLoopID == loopID,
+                          self.activeModule == .develop,
+                          self.activePhotoID == request.photo.id else {
+                        continue
+                    }
+
+                    if let diskCG, self.pendingRenderRequest == nil {
+                        self.standardPreviewLRU.set(cacheKey, value: diskCG)
+                        self.fullQualityRenderedKey = nil
+                        self.viewportTile = nil
+                        self.renderedImage = diskCG
+                        self.renderedImageSize = CGSize(width: diskCG.width, height: diskCG.height)
+                        self.isRendering = false
+                        self.computeHistogramIfNeeded(from: diskCG, photoID: photoID, generation: request.generation)
+                        if request.photo.source == nil {
+                            Task { [weak self] in _ = await self?.ensureSourceLoaded(for: request.photo) }
+                        }
+                        self.finishPreviewStep(request: request)
+                        continue
+                    }
+                }
+
                 if !request.isInteractiveDrag && self.renderedImage == nil {
                     self.isRendering = true
                 }
@@ -1501,15 +1782,34 @@ final class AppState: ObservableObject {
                     continue
                 }
 
+                // Level 0 Embedded JPEG quick-first-frame when LibRaw hasn't decoded yet
+                let currentEdge = self.renderedImage.map { max($0.width, $0.height) } ?? 0
+                if !request.isInteractiveDrag &&
+                    currentEdge < 900 &&
+                    !pipeline.source.hasCachedHalfLibRaw &&
+                    effectiveSettings.crop.isIdentityRect {
+                    let embeddedCG = await Task.detached(priority: .userInitiated) {
+                        pipeline.source.embeddedPreview(maxPixelSize: 2048)
+                    }.value
+                    if !Task.isCancelled,
+                       self.previewLoopID == loopID,
+                       self.activeModule == .develop,
+                       self.activePhotoID == request.photo.id,
+                       self.pendingRenderRequest == nil,
+                       let embeddedCG {
+                        self.renderedImage = embeddedCG
+                        self.renderedImageSize = CGSize(width: embeddedCG.width, height: embeddedCG.height)
+                        self.isRendering = false
+                    }
+                }
+
+                self.touchHalfDecodeLRU(request.photo)
+
                 let now = CFAbsoluteTimeGetCurrent()
                 let shouldComputeHistogram = !request.isInteractiveDrag || (now - self.lastHistogramTime) >= 0.15
                 if shouldComputeHistogram {
                     self.lastHistogramTime = now
                 }
-
-                let effectiveSettings = request.settings
-                let uncropped = request.uncropped
-                let maxPixelSize = request.maxPixelSize
 
                 let output = await Task.detached(priority: .userInitiated) { () -> (CGImage?, CGSize, Histogram?) in
                     if Task.isCancelled { return (nil, .zero, nil) }
@@ -1543,8 +1843,25 @@ final class AppState: ObservableObject {
 
                 if let cg = output.0 {
                     self.fullQualityRenderedKey = nil
+                    self.viewportTile = nil
                     self.renderedImage = cg
                     self.renderedImageSize = output.1
+
+                    if shouldSaveDiskPreview {
+                        self.standardPreviewLRU.set(cacheKey, value: cg)
+                        if let workspaceDir {
+                            let photoID = request.photo.id
+                            Task.detached(priority: .utility) {
+                                try? PreviewPyramidStore.savePreview(
+                                    cg,
+                                    for: photoID,
+                                    level: .standard,
+                                    fingerprint: fingerprint,
+                                    in: workspaceDir
+                                )
+                            }
+                        }
+                    }
                 }
                 if let hist = output.2 {
                     self.histogram = hist
@@ -1553,20 +1870,43 @@ final class AppState: ObservableObject {
                     self.isRendering = false
                 }
 
-                if self.pendingRenderRequest == nil &&
-                    !self.isDraggingSlider &&
-                    !self.isPinchingZoom &&
-                    self.needsFullQuality &&
-                    !self.isCropToolActive {
-                    self.scheduleFullQualityRefine(immediate: false, delayMilliseconds: 400, forGeneration: request.generation)
-                }
+                self.finishPreviewStep(request: request)
             }
+        }
+    }
+
+    private func finishPreviewStep(request: PendingRenderRequest) {
+        guard pendingRenderRequest == nil,
+              !isDraggingSlider,
+              !isPinchingZoom else {
+            return
+        }
+        if needsFullQuality && !isCropToolActive {
+            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250, forGeneration: request.generation)
+        } else if !isCropToolActive {
+            scheduleLookaheadPrefetch(around: request.photo.id)
+        }
+    }
+
+    private func computeHistogramIfNeeded(from cgImage: CGImage, photoID: UUID, generation: UInt64) {
+        guard histogram == nil else { return }
+        Task { [weak self] in
+            let hist = await Task.detached(priority: .utility) {
+                let ci = CIImage(cgImage: cgImage)
+                return HistogramCalculator.compute(ci, context: .shared)
+            }.value
+            guard let self,
+                  self.activeModule == .develop,
+                  self.activePhotoID == photoID,
+                  self.renderGeneration == generation,
+                  self.histogram == nil else { return }
+            self.histogram = hist
         }
     }
 
     private func scheduleFullQualityRefine(
         immediate: Bool,
-        delayMilliseconds: Int = 400,
+        delayMilliseconds: Int = 250,
         forGeneration existingGeneration: UInt64? = nil
     ) {
         guard activeModule == .develop,
@@ -1581,18 +1921,39 @@ final class AppState: ObservableObject {
             showBeforeAfter: showBeforeAfter
         )
         if fullQualityRenderedKey == key && renderedImage != nil {
+            if viewportTile != nil { viewportTile = nil }
+            return
+        }
+
+        let fingerprint = PreviewPyramidStore.settingsFingerprint(
+            effectiveSettings,
+            showBeforeAfter: showBeforeAfter
+        )
+        let cacheKey = PreviewCacheKey(photoID: photo.id, fingerprint: fingerprint)
+
+        // Instant Level 2 hit from memory LRU
+        if let cachedFull = fullPreviewLRU.get(cacheKey) {
+            fullQualityRenderedKey = key
+            viewportTile = nil
+            renderedImage = cachedFull
+            renderedImageSize = CGSize(width: cachedFull.width, height: cachedFull.height)
+            isRendering = false
+            computeHistogramIfNeeded(from: cachedFull, photoID: photo.id, generation: existingGeneration ?? renderGeneration)
+            scheduleLookaheadPrefetch(around: photo.id)
             return
         }
 
         fullRenderTask?.cancel()
+        cancelPrefetch()
 
         let generation = existingGeneration ?? renderGeneration
         let targetPhotoID = photo.id
         let needsHistogram = (self.histogram == nil)
+        let workspaceDir = self.workspaceDirectory
 
         fullRenderTask = Task { [weak self] in
             guard let self else { return }
-            if !immediate {
+            if !immediate && delayMilliseconds > 0 {
                 do {
                     try await Task.sleep(for: .milliseconds(delayMilliseconds))
                 } catch {
@@ -1608,26 +1969,105 @@ final class AppState: ObservableObject {
                   self.renderGeneration == generation,
                   self.activePhotoID == targetPhotoID else { return }
 
+            // Check Disk Level 2 cache first (~100 ms vs ~4.6 s LibRaw full decode)
+            if let workspaceDir {
+                let diskFull = await Task.detached(priority: .userInitiated) {
+                    PreviewPyramidStore.loadPreview(
+                        for: targetPhotoID,
+                        level: .full,
+                        fingerprint: fingerprint,
+                        in: workspaceDir
+                    )
+                }.value
+
+                guard !Task.isCancelled,
+                      self.renderGeneration == generation,
+                      self.activePhotoID == targetPhotoID else { return }
+
+                if let diskFull {
+                    self.fullPreviewLRU.set(cacheKey, value: diskFull)
+                    self.fullQualityRenderedKey = key
+                    self.viewportTile = nil
+                    self.renderedImage = diskFull
+                    self.renderedImageSize = CGSize(width: diskFull.width, height: diskFull.height)
+                    self.isRendering = false
+                    self.computeHistogramIfNeeded(from: diskFull, photoID: targetPhotoID, generation: generation)
+                    if photo.source == nil {
+                        Task { [weak self] in _ = await self?.ensureSourceLoaded(for: photo) }
+                    }
+                    self.scheduleLookaheadPrefetch(around: targetPhotoID)
+                    return
+                }
+            }
+
             guard let pipeline = await self.ensureSourceLoaded(for: photo) else { return }
             guard !Task.isCancelled,
                   self.renderGeneration == generation,
                   self.activePhotoID == targetPhotoID else { return }
 
+            self.touchFullDecodeLRU(photo)
             self.isRendering = true
 
-            let output = await Task.detached(priority: .userInitiated) { () -> (CGImage?, CGSize, Histogram?) in
-                if Task.isCancelled { return (nil, .zero, nil) }
+            // Snapshot viewport geometry for Option B tile fast-path
+            let snapshotCanvasPts = self.canvasPointSize
+            let snapshotZoom = self.zoomState.zoomScale
+            let snapshotPan = self.zoomState.panOffset
+
+            // Phase 1: Render 1:1 pipeline + viewport-cropped visible tile first
+            let phase1 = await Task.detached(priority: .userInitiated) { () -> (CIImage?, CGImage?, ViewportTileSpec?) in
+                if Task.isCancelled { return (nil, nil, nil) }
                 do {
                     let ciImage = try pipeline.render(effectiveSettings, quality: .full)
-                    if Task.isCancelled { return (nil, .zero, nil) }
-                    let cgImage = RenderContext.shared.makeCGImage(ciImage)
-                    let hist: Histogram? = needsHistogram
-                        ? HistogramCalculator.compute(ciImage, context: .shared)
-                        : nil
-                    return (cgImage, ciImage.extent.size, hist)
+                    if Task.isCancelled { return (nil, nil, nil) }
+                    let fitted = Self.fittedDisplaySize(
+                        imageSize: ciImage.extent.size,
+                        canvasSize: snapshotCanvasPts,
+                        padding: 20
+                    )
+                    if let spec = ViewportCropMath.computeVisibleTile(
+                        imageExtent: ciImage.extent,
+                        fittedSize: fitted,
+                        canvasSize: snapshotCanvasPts,
+                        zoomScale: snapshotZoom,
+                        panOffset: snapshotPan
+                    ), let tileCG = RenderContext.shared.makeCGImage(ciImage, from: spec.pixelRect) {
+                        return (ciImage, tileCG, spec)
+                    }
+                    return (ciImage, nil, nil)
                 } catch {
-                    return (nil, .zero, nil)
+                    return (nil, nil, nil)
                 }
+            }.value
+
+            guard !Task.isCancelled,
+                  self.renderGeneration == generation,
+                  self.activePhotoID == targetPhotoID,
+                  let fullCI = phase1.0 else {
+                if self.activePhotoID == targetPhotoID && self.isRendering {
+                    self.isRendering = false
+                }
+                return
+            }
+
+            // Immediately put sharp 1:1 viewport tile on screen before rasterizing full 32 MP CGImage
+            if let tileCG = phase1.1, let spec = phase1.2 {
+                self.viewportTile = ViewportTile(
+                    photoID: targetPhotoID,
+                    fingerprint: fingerprint,
+                    image: tileCG,
+                    normalizedRect: spec.normalizedRect
+                )
+            }
+
+            // Phase 2: Complete full 1:1 CGImage rasterization & persist disk Level 2
+            let phase2 = await Task.detached(priority: .userInitiated) { () -> (CGImage?, CGSize, Histogram?) in
+                if Task.isCancelled { return (nil, .zero, nil) }
+                let cgImage = RenderContext.shared.makeCGImage(fullCI)
+                if Task.isCancelled { return (nil, .zero, nil) }
+                let hist: Histogram? = needsHistogram
+                    ? HistogramCalculator.compute(fullCI, context: .shared)
+                    : nil
+                return (cgImage, fullCI.extent.size, hist)
             }.value
 
             guard !Task.isCancelled,
@@ -1639,15 +2079,185 @@ final class AppState: ObservableObject {
                 return
             }
 
-            if let cg = output.0 {
+            if let fullCG = phase2.0 {
+                self.fullPreviewLRU.set(cacheKey, value: fullCG)
                 self.fullQualityRenderedKey = key
-                self.renderedImage = cg
-                self.renderedImageSize = output.1
+                self.viewportTile = nil
+                self.renderedImage = fullCG
+                self.renderedImageSize = phase2.1
+
+                if let workspaceDir {
+                    Task.detached(priority: .utility) {
+                        try? PreviewPyramidStore.savePreview(
+                            fullCG,
+                            for: targetPhotoID,
+                            level: .full,
+                            fingerprint: fingerprint,
+                            in: workspaceDir
+                        )
+                    }
+                }
             }
-            if let hist = output.2 {
+            if let hist = phase2.2 {
                 self.histogram = hist
             }
             self.isRendering = false
+            self.scheduleLookaheadPrefetch(around: targetPhotoID)
+        }
+    }
+
+    // MARK: - Lookahead Prefetch
+
+    private func scheduleLookaheadPrefetch(around centerPhotoID: UUID) {
+        guard activeModule == .develop,
+              !isDraggingSlider,
+              !isPinchingZoom,
+              !isCropToolActive,
+              !isPreviewRenderInFlight else { return }
+
+        let ordered = filteredPhotos.isEmpty ? photos : filteredPhotos
+        guard let centerIdx = ordered.firstIndex(where: { $0.id == centerPhotoID }) else { return }
+
+        let currentItem = ordered[centerIdx]
+        var level1Neighbors: [PhotoItem] = []
+        if centerIdx + 1 < ordered.count { level1Neighbors.append(ordered[centerIdx + 1]) }
+        if centerIdx - 1 >= 0 { level1Neighbors.append(ordered[centerIdx - 1]) }
+        if centerIdx + 2 < ordered.count { level1Neighbors.append(ordered[centerIdx + 2]) }
+
+        let nextItem: PhotoItem? = (centerIdx + 1 < ordered.count) ? ordered[centerIdx + 1] : nil
+        let showBA = showBeforeAfter
+
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            // Short settle delay so rapid arrow-key skimming doesn't spawn useless decodes
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.activeModule == .develop,
+                  !self.isDraggingSlider,
+                  !self.isPinchingZoom,
+                  !self.isCropToolActive,
+                  !self.isPreviewRenderInFlight else { return }
+
+            // 1. Standard (Level 1) previews for N+1, N-1
+            for neighbor in level1Neighbors.prefix(2) {
+                if Task.isCancelled || self.isPreviewRenderInFlight { return }
+                await self.prefetchPreview(for: neighbor, level: .standard, showBeforeAfter: showBA)
+            }
+
+            // 2. 1:1 (Level 2) prewarm for current photo N so zoom is instantaneous
+            if !Task.isCancelled && !self.isPreviewRenderInFlight {
+                await self.prefetchPreview(for: currentItem, level: .full, showBeforeAfter: showBA)
+            }
+
+            // 3. Standard (Level 1) preview for N+2
+            if level1Neighbors.count > 2, !Task.isCancelled, !self.isPreviewRenderInFlight {
+                await self.prefetchPreview(for: level1Neighbors[2], level: .standard, showBeforeAfter: showBA)
+            }
+
+            // 4. 1:1 (Level 2) prewarm for N+1 if completely idle
+            if let nextItem, !Task.isCancelled, !self.isPreviewRenderInFlight {
+                await self.prefetchPreview(for: nextItem, level: .full, showBeforeAfter: showBA)
+            }
+        }
+    }
+
+    private func prefetchPreview(for item: PhotoItem, level: PreviewLevel, showBeforeAfter: Bool) async {
+        guard !item.isMissing,
+              activeModule == .develop,
+              !isDraggingSlider,
+              !isPinchingZoom,
+              !Task.isCancelled else { return }
+
+        let settings = showBeforeAfter ? EditSettings.default : item.settings
+        let fingerprint = PreviewPyramidStore.settingsFingerprint(settings, showBeforeAfter: showBeforeAfter)
+        let cacheKey = PreviewCacheKey(photoID: item.id, fingerprint: fingerprint)
+        let workspaceDir = self.workspaceDirectory
+        let itemID = item.id
+
+        switch level {
+        case .standard:
+            if standardPreviewLRU.contains(cacheKey) || fullPreviewLRU.contains(cacheKey) {
+                return
+            }
+        case .full:
+            if fullPreviewLRU.contains(cacheKey) {
+                return
+            }
+        }
+
+        // Check disk cache first without triggering LibRaw decode
+        if let workspaceDir {
+            let diskCG = await Task.detached(priority: .utility) {
+                PreviewPyramidStore.loadPreview(
+                    for: itemID,
+                    level: level,
+                    fingerprint: fingerprint,
+                    in: workspaceDir
+                )
+            }.value
+
+            guard !Task.isCancelled, activeModule == .develop else { return }
+
+            if let diskCG {
+                switch level {
+                case .standard:
+                    standardPreviewLRU.set(cacheKey, value: diskCG)
+                case .full:
+                    fullPreviewLRU.set(cacheKey, value: diskCG)
+                }
+                return
+            }
+        }
+
+        guard let pipeline = await ensureSourceLoaded(for: item),
+              !Task.isCancelled,
+              activeModule == .develop,
+              !isDraggingSlider,
+              !isPinchingZoom else { return }
+
+        switch level {
+        case .standard:
+            touchHalfDecodeLRU(item)
+        case .full:
+            touchFullDecodeLRU(item)
+        }
+
+        let priority: TaskPriority = (level == .standard) ? .utility : .background
+        let renderedCG: CGImage? = await Task.detached(priority: priority) { () -> CGImage? in
+            if Task.isCancelled { return nil }
+            let quality: RenderQuality = (level == .standard)
+                ? .preview(maxPixelSize: 2048)
+                : .full
+            guard let ci = try? pipeline.render(settings, quality: quality), !Task.isCancelled else {
+                return nil
+            }
+            return RenderContext.shared.makeCGImage(ci)
+        }.value
+
+        guard !Task.isCancelled, activeModule == .develop, let renderedCG else { return }
+
+        switch level {
+        case .standard:
+            standardPreviewLRU.set(cacheKey, value: renderedCG)
+        case .full:
+            fullPreviewLRU.set(cacheKey, value: renderedCG)
+        }
+
+        if let workspaceDir {
+            Task.detached(priority: .background) {
+                try? PreviewPyramidStore.savePreview(
+                    renderedCG,
+                    for: itemID,
+                    level: level,
+                    fingerprint: fingerprint,
+                    in: workspaceDir
+                )
+            }
         }
     }
 

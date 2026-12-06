@@ -470,6 +470,40 @@ public final class RawImageSource: @unchecked Sendable {
         return nil
     }
 
+    public func prewarmLibRaw(halfSize: Bool) throws {
+        guard backend == .libRaw else { return }
+        _ = try cachedOrDecodeLibRaw(halfSize: halfSize)
+    }
+
+    public var hasCachedFullLibRaw: Bool {
+        libRawCacheLock.lock()
+        defer { libRawCacheLock.unlock() }
+        return cachedFullLibRawImage != nil
+    }
+
+    public var hasCachedHalfLibRaw: Bool {
+        libRawCacheLock.lock()
+        defer { libRawCacheLock.unlock() }
+        return cachedHalfLibRawImage != nil
+    }
+
+    public func evictFullResolutionCache() {
+        libRawCacheLock.lock()
+        defer { libRawCacheLock.unlock() }
+        cachedFullLibRawImage = nil
+        if cachedLibRawScaledPreview?.halfSize == false {
+            cachedLibRawScaledPreview = nil
+        }
+    }
+
+    public func evictAllDecodedCaches() {
+        libRawCacheLock.lock()
+        defer { libRawCacheLock.unlock() }
+        cachedFullLibRawImage = nil
+        cachedHalfLibRawImage = nil
+        cachedLibRawScaledPreview = nil
+    }
+
     // MARK: - Helpers
 
     private func cachedOrDecodeLibRawScaled(scaleFactor: Double) throws -> CIImage {
