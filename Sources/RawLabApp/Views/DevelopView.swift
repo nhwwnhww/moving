@@ -7,19 +7,7 @@ import SwiftUI
 struct DevelopView: View {
     @ObservedObject var appState: AppState
 
-    @State private var panOffset: CGSize = .zero
-    @State private var dragStartPan: CGSize = .zero
     @State private var currentCanvasSize: CGSize = .zero
-
-    private var zoomLabel: String {
-        if appState.isCropToolActive || appState.zoomScale <= 1.005 {
-            return "Fit"
-        }
-        if appState.isZoomedTo100 {
-            return "100%"
-        }
-        return "\(Int((appState.zoomScale * 100).rounded()))%"
-    }
 
     var body: some View {
         if let photo = appState.activePhoto {
@@ -47,29 +35,6 @@ struct DevelopView: View {
                     }
                 )
                 .frame(width: 312)
-            }
-            .onChange(of: appState.activePhotoID) { _, _ in
-                panOffset = .zero
-                dragStartPan = .zero
-            }
-            .onChange(of: appState.zoomScale) { _, newScale in
-                if newScale <= 1.005 {
-                    panOffset = .zero
-                    dragStartPan = .zero
-                } else if let cg = appState.renderedImage, currentCanvasSize.width > 0 {
-                    let fitted = fittedRect(
-                        imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
-                        in: currentCanvasSize,
-                        padding: 20
-                    )
-                    let clamped = clampedPan(
-                        panOffset,
-                        displaySize: CGSize(width: fitted.width * newScale, height: fitted.height * newScale),
-                        canvasSize: currentCanvasSize
-                    )
-                    panOffset = clamped
-                    dragStartPan = clamped
-                }
             }
         } else {
             VStack(spacing: 12) {
@@ -100,7 +65,6 @@ struct DevelopView: View {
                 GeometryReader { geo in
                     let scale = NSScreen.main?.backingScaleFactor ?? 2.0
                     let canvasSize = geo.size
-                    let effectiveScale: CGFloat = appState.isCropToolActive ? 1.0 : max(1.0, appState.zoomScale)
 
                     ZStack {
                         if let cgImage = appState.renderedImage {
@@ -111,48 +75,17 @@ struct DevelopView: View {
                                 in: canvasSize,
                                 padding: 20
                             )
-                            let displayW = fitted.width * effectiveScale
-                            let displayH = fitted.height * effectiveScale
-                            let displaySize = CGSize(width: displayW, height: displayH)
-                            let activePan = effectiveScale > 1.005
-                                ? clampedPan(panOffset, displaySize: displaySize, canvasSize: canvasSize)
-                                : .zero
 
-                            Image(decorative: cgImage, scale: 1.0, orientation: .up)
-                                .resizable()
-                                .frame(width: displayW, height: displayH)
-                                .position(
-                                    x: canvasSize.width / 2 + activePan.width,
-                                    y: canvasSize.height / 2 + activePan.height
-                                )
-                                .frame(width: canvasSize.width, height: canvasSize.height)
-                                .clipped()
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture(minimumDistance: 3)
-                                        .onChanged { value in
-                                            guard effectiveScale > 1.01 else { return }
-                                            let next = CGSize(
-                                                width: dragStartPan.width + value.translation.width,
-                                                height: dragStartPan.height + value.translation.height
-                                            )
-                                            panOffset = clampedPan(next, displaySize: displaySize, canvasSize: canvasSize)
-                                        }
-                                        .onEnded { _ in
-                                            guard effectiveScale > 1.01 else { return }
-                                            dragStartPan = panOffset
-                                        }
-                                )
-                                .onTapGesture {
-                                    guard !appState.isCropToolActive else { return }
-                                    if effectiveScale > 1.01 {
-                                        panOffset = .zero
-                                        dragStartPan = .zero
-                                        appState.resetZoom()
-                                    } else {
-                                        appState.toggleFitOr100()
-                                    }
-                                }
+                            DevelopCanvasImageView(
+                                cgImage: cgImage,
+                                fitted: fitted,
+                                canvasSize: canvasSize,
+                                isCropToolActive: appState.isCropToolActive,
+                                zoomState: appState.zoomState,
+                                clampedPan: clampedPan,
+                                onToggleFitOr100: { appState.toggleFitOr100() },
+                                onResetZoom: { appState.resetZoom() }
+                            )
 
                             if appState.isCropToolActive && !appState.showBeforeAfter {
                                 CropOverlayView(
@@ -319,21 +252,11 @@ struct DevelopView: View {
             Spacer()
 
             // Zoom Fit / 100% / Pinch readout
-            Button {
-                appState.toggleFitOr100()
-            } label: {
-                let zoomed = appState.zoomScale > 1.005 && !appState.isCropToolActive
-                Text(zoomLabel)
-                    .font(.system(size: 11, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundColor(zoomed ? .white : Color(white: 0.75))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(zoomed ? Color.accentColor : Color(white: 0.24))
-                    .cornerRadius(4)
-            }
-            .buttonStyle(.plain)
-            .help("Toggle Fit / 100% (Z), Pinch to Zoom, Cmd+= / Cmd- / Cmd+0")
+            CanvasToolbarZoomButton(
+                zoomState: appState.zoomState,
+                isCropToolActive: appState.isCropToolActive,
+                onToggle: { appState.toggleFitOr100() }
+            )
 
             // Before / After
             Button {
@@ -486,15 +409,16 @@ struct DevelopView: View {
               canvasSize.width > 0,
               canvasSize.height > 0 else { return }
 
-        let oldScale = max(1.0, appState.zoomScale)
+        let zoom = appState.zoomState
+        let oldScale = max(1.0, zoom.zoomScale)
         let rawNewScale = oldScale * max(0.2, 1.0 + magnification)
         let clampedNewScale = max(1.0, min(8.0, rawNewScale))
 
         appState.setZoomScaleFromPinch(clampedNewScale, phaseEnded: ended)
 
         if clampedNewScale <= 1.005 {
-            panOffset = .zero
-            dragStartPan = .zero
+            zoom.panOffset = .zero
+            zoom.dragStartPan = .zero
             return
         }
 
@@ -506,16 +430,17 @@ struct DevelopView: View {
         let ratio = clampedNewScale / oldScale
         let dX = localPt.x - canvasSize.width / 2
         let dY = localPt.y - canvasSize.height / 2
-        let nextX = dX - (dX - panOffset.width) * ratio
-        let nextY = dY - (dY - panOffset.height) * ratio
+        let nextX = dX - (dX - zoom.panOffset.width) * ratio
+        let nextY = dY - (dY - zoom.panOffset.height) * ratio
         let nextDispSize = CGSize(width: fitted.width * clampedNewScale, height: fitted.height * clampedNewScale)
         let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
-        panOffset = clamped
-        dragStartPan = clamped
+        zoom.panOffset = clamped
+        zoom.dragStartPan = clamped
     }
 
     private func handleTrackpadScroll(delta: CGSize, canvasSize: CGSize) {
-        guard appState.zoomScale > 1.01,
+        let zoom = appState.zoomState
+        guard zoom.zoomScale > 1.01,
               let cg = appState.renderedImage,
               canvasSize.width > 0,
               canvasSize.height > 0 else { return }
@@ -525,22 +450,21 @@ struct DevelopView: View {
             in: canvasSize,
             padding: 20
         )
-        let scale = max(1.0, appState.zoomScale)
+        let scale = max(1.0, zoom.zoomScale)
         let displaySize = CGSize(width: fitted.width * scale, height: fitted.height * scale)
         let next = CGSize(
-            width: panOffset.width + delta.width,
-            height: panOffset.height + delta.height
+            width: zoom.panOffset.width + delta.width,
+            height: zoom.panOffset.height + delta.height
         )
         let clamped = clampedPan(next, displaySize: displaySize, canvasSize: canvasSize)
-        panOffset = clamped
-        dragStartPan = clamped
+        zoom.panOffset = clamped
+        zoom.dragStartPan = clamped
     }
 
     private func handleSmartMagnify(at localPt: CGPoint, canvasSize: CGSize) {
         guard !appState.isCropToolActive else { return }
-        if appState.zoomScale > 1.01 || appState.isZoomedTo100 {
-            panOffset = .zero
-            dragStartPan = .zero
+        let zoom = appState.zoomState
+        if zoom.zoomScale > 1.01 || zoom.isZoomedTo100 {
             appState.resetZoom()
             return
         }
@@ -558,11 +482,138 @@ struct DevelopView: View {
             let nextY = dY - dY * targetScale
             let nextDispSize = CGSize(width: fitted.width * targetScale, height: fitted.height * targetScale)
             let clamped = clampedPan(CGSize(width: nextX, height: nextY), displaySize: nextDispSize, canvasSize: canvasSize)
-            panOffset = clamped
-            dragStartPan = clamped
+            zoom.panOffset = clamped
+            zoom.dragStartPan = clamped
         }
-        appState.zoomScale = targetScale
+        zoom.zoomScale = targetScale
         appState.isZoomedTo100 = true
+    }
+}
+
+// MARK: - Isolated GPU-Composited Zoom Canvas & Readouts
+
+private struct DevelopCanvasImageView: View {
+    let cgImage: CGImage
+    let fitted: CGRect
+    let canvasSize: CGSize
+    let isCropToolActive: Bool
+    @ObservedObject var zoomState: ZoomController
+    let clampedPan: (CGSize, CGSize, CGSize) -> CGSize
+    let onToggleFitOr100: () -> Void
+    let onResetZoom: () -> Void
+
+    var body: some View {
+        let effectiveScale: CGFloat = isCropToolActive ? 1.0 : max(1.0, zoomState.zoomScale)
+        let displaySize = CGSize(width: fitted.width * effectiveScale, height: fitted.height * effectiveScale)
+        let activePan = effectiveScale > 1.005
+            ? clampedPan(zoomState.panOffset, displaySize, canvasSize)
+            : .zero
+
+        ZStack {
+            Image(decorative: cgImage, scale: 1.0, orientation: .up)
+                .resizable()
+                .frame(width: fitted.width, height: fitted.height)
+                .scaleEffect(effectiveScale)
+                .offset(activePan)
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .clipped()
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 3)
+                .onChanged { value in
+                    guard effectiveScale > 1.01 else { return }
+                    let next = CGSize(
+                        width: zoomState.dragStartPan.width + value.translation.width,
+                        height: zoomState.dragStartPan.height + value.translation.height
+                    )
+                    zoomState.panOffset = clampedPan(next, displaySize, canvasSize)
+                }
+                .onEnded { _ in
+                    guard effectiveScale > 1.01 else { return }
+                    zoomState.dragStartPan = zoomState.panOffset
+                }
+        )
+        .onTapGesture {
+            guard !isCropToolActive else { return }
+            if effectiveScale > 1.01 {
+                onResetZoom()
+            } else {
+                onToggleFitOr100()
+            }
+        }
+    }
+}
+
+private struct CanvasToolbarZoomButton: View {
+    @ObservedObject var zoomState: ZoomController
+    let isCropToolActive: Bool
+    let onToggle: () -> Void
+
+    private var label: String {
+        if isCropToolActive || zoomState.zoomScale <= 1.005 {
+            return "Fit"
+        }
+        if zoomState.isZoomedTo100 {
+            return "100%"
+        }
+        return "\(Int((zoomState.zoomScale * 100).rounded()))%"
+    }
+
+    var body: some View {
+        Button(action: onToggle) {
+            let zoomed = zoomState.zoomScale > 1.005 && !isCropToolActive
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(zoomed ? .white : Color(white: 0.75))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(zoomed ? Color.accentColor : Color(white: 0.24))
+                .cornerRadius(4)
+        }
+        .buttonStyle(.plain)
+        .help("Toggle Fit / 100% (Z), Pinch to Zoom, Cmd+= / Cmd- / Cmd+0")
+    }
+}
+
+private struct NavigatorZoomControls: View {
+    @ObservedObject var zoomState: ZoomController
+    let isCropToolActive: Bool
+    let onResetFit: () -> Void
+    let onSelect100: () -> Void
+
+    var body: some View {
+        HStack {
+            let isFit = zoomState.zoomScale <= 1.005 && !zoomState.isZoomedTo100
+            Button("Fit", action: onResetFit)
+                .font(.system(size: 10, weight: isFit ? .bold : .regular))
+                .foregroundColor(isFit ? .white : Color(white: 0.65))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(isFit ? Color(white: 0.3) : Color.clear)
+                .cornerRadius(4)
+                .buttonStyle(.plain)
+
+            Button("100%", action: onSelect100)
+                .disabled(isCropToolActive)
+                .font(.system(size: 10, weight: zoomState.isZoomedTo100 ? .bold : .regular))
+                .foregroundColor(zoomState.isZoomedTo100 ? .white : Color(white: 0.65))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(zoomState.isZoomedTo100 ? Color(white: 0.3) : Color.clear)
+                .cornerRadius(4)
+                .buttonStyle(.plain)
+
+            Spacer()
+
+            if zoomState.zoomScale > 1.005 && !zoomState.isZoomedTo100 {
+                Text("\(Int((zoomState.zoomScale * 100).rounded()))%")
+                    .font(.system(size: 10, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(Color(white: 0.7))
+            }
+        }
     }
 }
 
@@ -796,43 +847,17 @@ private struct DevelopLeftSidebar: View {
             .frame(height: 130)
             .cornerRadius(4)
 
-            HStack {
-                let isFit = appState.zoomScale <= 1.005 && !appState.isZoomedTo100
-                Button("Fit") {
-                    appState.resetZoom()
-                }
-                .font(.system(size: 10, weight: isFit ? .bold : .regular))
-                .foregroundColor(isFit ? .white : Color(white: 0.65))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(isFit ? Color(white: 0.3) : Color.clear)
-                .cornerRadius(4)
-                .buttonStyle(.plain)
-
-                Button("100%") {
+            NavigatorZoomControls(
+                zoomState: appState.zoomState,
+                isCropToolActive: appState.isCropToolActive,
+                onResetFit: { appState.resetZoom() },
+                onSelect100: {
                     if !appState.isZoomedTo100 && !appState.isCropToolActive {
                         appState.zoomScale = appState.computed100PercentZoomScale()
                         appState.isZoomedTo100 = true
                     }
                 }
-                .disabled(appState.isCropToolActive)
-                .font(.system(size: 10, weight: appState.isZoomedTo100 ? .bold : .regular))
-                .foregroundColor(appState.isZoomedTo100 ? .white : Color(white: 0.65))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(appState.isZoomedTo100 ? Color(white: 0.3) : Color.clear)
-                .cornerRadius(4)
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                if appState.zoomScale > 1.005 && !appState.isZoomedTo100 {
-                    Text("\(Int((appState.zoomScale * 100).rounded()))%")
-                        .font(.system(size: 10, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundColor(Color(white: 0.7))
-                }
-            }
+            )
         }
     }
 

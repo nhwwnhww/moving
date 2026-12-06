@@ -6,6 +6,15 @@ import RawCore
 import UniformTypeIdentifiers
 
 @MainActor
+final class ZoomController: ObservableObject {
+    @Published var zoomScale: CGFloat = 1.0
+    @Published var isPinchingZoom: Bool = false
+    @Published var isZoomedTo100: Bool = false
+    @Published var panOffset: CGSize = .zero
+    var dragStartPan: CGSize = .zero
+}
+
+@MainActor
 final class AppState: ObservableObject {
     @Published var photos: [PhotoItem] = []
     @Published var activePhotoID: URL?
@@ -26,21 +35,33 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var zoomScale: CGFloat = 1.0
-    @Published var isPinchingZoom: Bool = false
-    @Published var isZoomedTo100: Bool = false {
-        didSet {
-            if oldValue != isZoomedTo100 {
-                if isZoomedTo100 && activeModule == .develop && !isCropToolActive {
-                    if zoomScale <= 1.01 {
-                        zoomScale = computed100PercentZoomScale()
+    let zoomState = ZoomController()
+    var zoomScale: CGFloat {
+        get { zoomState.zoomScale }
+        set { zoomState.zoomScale = newValue }
+    }
+    var isPinchingZoom: Bool {
+        get { zoomState.isPinchingZoom }
+        set { zoomState.isPinchingZoom = newValue }
+    }
+    var isZoomedTo100: Bool {
+        get { zoomState.isZoomedTo100 }
+        set {
+            let oldValue = zoomState.isZoomedTo100
+            zoomState.isZoomedTo100 = newValue
+            if oldValue != newValue {
+                if newValue && activeModule == .develop && !isCropToolActive {
+                    if zoomState.zoomScale <= 1.01 {
+                        zoomState.zoomScale = computed100PercentZoomScale()
                     }
                     scheduleFullQualityRefine(immediate: true)
-                } else if !isZoomedTo100 {
+                } else if !newValue {
                     fullRenderTask?.cancel()
                     fullRenderTask = nil
-                    if !isPinchingZoom && zoomScale > 1.01 {
-                        zoomScale = 1.0
+                    if !zoomState.isPinchingZoom && zoomState.zoomScale > 1.01 {
+                        zoomState.zoomScale = 1.0
+                        zoomState.panOffset = .zero
+                        zoomState.dragStartPan = .zero
                     }
                 }
             }
@@ -95,6 +116,12 @@ final class AppState: ObservableObject {
         let generation: UInt64
     }
 
+    private struct FullQualityKey: Equatable {
+        let photoID: URL
+        let settings: EditSettings
+        let showBeforeAfter: Bool
+    }
+
     private var dragBaselineSettings: EditSettings?
     private var isDraggingSlider: Bool = false
     private var pendingRenderRequest: PendingRenderRequest?
@@ -102,6 +129,7 @@ final class AppState: ObservableObject {
     private var previewLoopTask: Task<Void, Never>?
     private var previewLoopID: UUID?
     private var fullRenderTask: Task<Void, Never>?
+    private var fullQualityRenderedKey: FullQualityKey?
     private var renderGeneration: UInt64 = 0
     private var lastHistogramTime: CFAbsoluteTime = 0
     private var sidecarSaveTasks: [URL: Task<Void, Never>] = [:]
@@ -164,23 +192,23 @@ final class AppState: ObservableObject {
     func zoomIn() {
         guard activeModule == .develop, !isCropToolActive else { return }
         isZoomedTo100 = false
-        let next = max(1.0, min(8.0, zoomScale * 1.25))
-        zoomScale = next
+        let next = max(1.0, min(8.0, zoomState.zoomScale * 1.25))
+        zoomState.zoomScale = next
         if next > 1.25 {
-            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250)
+            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 400)
         }
     }
 
     func zoomOut() {
         guard activeModule == .develop, !isCropToolActive else { return }
         isZoomedTo100 = false
-        let next = zoomScale / 1.25
+        let next = zoomState.zoomScale / 1.25
         if next <= 1.03 {
             resetZoom()
         } else {
-            zoomScale = next
+            zoomState.zoomScale = next
             if next > 1.25 {
-                scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250)
+                scheduleFullQualityRefine(immediate: false, delayMilliseconds: 400)
             }
         }
     }
@@ -188,21 +216,25 @@ final class AppState: ObservableObject {
     func resetZoom() {
         fullRenderTask?.cancel()
         fullRenderTask = nil
-        isPinchingZoom = false
-        if zoomScale != 1.0 {
-            zoomScale = 1.0
+        zoomState.isPinchingZoom = false
+        if zoomState.zoomScale != 1.0 {
+            zoomState.zoomScale = 1.0
         }
-        if isZoomedTo100 {
-            isZoomedTo100 = false
+        if zoomState.panOffset != .zero {
+            zoomState.panOffset = .zero
+        }
+        zoomState.dragStartPan = .zero
+        if zoomState.isZoomedTo100 {
+            zoomState.isZoomedTo100 = false
         }
     }
 
     func toggleFitOr100() {
         guard activeModule == .develop, !isCropToolActive else { return }
-        if isZoomedTo100 || zoomScale > 1.01 {
+        if zoomState.isZoomedTo100 || zoomState.zoomScale > 1.01 {
             resetZoom()
         } else {
-            zoomScale = computed100PercentZoomScale()
+            zoomState.zoomScale = computed100PercentZoomScale()
             isZoomedTo100 = true
         }
     }
@@ -211,24 +243,26 @@ final class AppState: ObservableObject {
         guard activeModule == .develop, !isCropToolActive, newScale.isFinite else { return }
         let clamped = max(1.0, min(8.0, newScale))
         if clamped <= 1.005 {
-            isPinchingZoom = !phaseEnded
+            zoomState.isPinchingZoom = !phaseEnded
             if phaseEnded {
                 resetZoom()
             } else {
-                isZoomedTo100 = false
-                zoomScale = 1.0
+                if zoomState.isZoomedTo100 { zoomState.isZoomedTo100 = false }
+                if zoomState.zoomScale != 1.0 { zoomState.zoomScale = 1.0 }
+                if zoomState.panOffset != .zero { zoomState.panOffset = .zero }
+                zoomState.dragStartPan = .zero
             }
             return
         }
 
-        isPinchingZoom = !phaseEnded
-        if isZoomedTo100 {
-            isZoomedTo100 = false
+        zoomState.isPinchingZoom = !phaseEnded
+        if zoomState.isZoomedTo100 {
+            zoomState.isZoomedTo100 = false
         }
-        zoomScale = clamped
+        zoomState.zoomScale = clamped
 
         if phaseEnded && clamped > 1.25 {
-            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250)
+            scheduleFullQualityRefine(immediate: false, delayMilliseconds: 400)
         } else if !phaseEnded {
             fullRenderTask?.cancel()
             fullRenderTask = nil
@@ -597,6 +631,7 @@ final class AppState: ObservableObject {
             cancelRenders()
             resetZoom()
             showBeforeAfter = false
+            fullQualityRenderedKey = nil
             renderedImage = nil
             renderedImageSize = .zero
             histogram = nil
@@ -650,6 +685,7 @@ final class AppState: ObservableObject {
         cancelRenders()
         resetZoom()
         showBeforeAfter = false
+        fullQualityRenderedKey = nil
         if activeModule == .develop {
             renderedImage = nil
             renderedImageSize = .zero
@@ -1009,6 +1045,7 @@ final class AppState: ObservableObject {
                 selectedPhotoIDs = [nextActiveID]
             }
             if activePhotoID == nil {
+                fullQualityRenderedKey = nil
                 renderedImage = nil
                 renderedImageSize = .zero
                 histogram = nil
@@ -1016,6 +1053,7 @@ final class AppState: ObservableObject {
                 resetZoom()
                 showBeforeAfter = false
             } else if activeModule == .develop {
+                fullQualityRenderedKey = nil
                 renderedImage = nil
                 histogram = nil
                 scheduleRender(immediatePreview: true)
@@ -1195,6 +1233,7 @@ final class AppState: ObservableObject {
                 }
 
                 if let cg = output.0 {
+                    self.fullQualityRenderedKey = nil
                     self.renderedImage = cg
                     self.renderedImageSize = output.1
                 }
@@ -1210,7 +1249,7 @@ final class AppState: ObservableObject {
                     !self.isPinchingZoom &&
                     self.needsFullQuality &&
                     !self.isCropToolActive {
-                    self.scheduleFullQualityRefine(immediate: false, delayMilliseconds: 250, forGeneration: request.generation)
+                    self.scheduleFullQualityRefine(immediate: false, delayMilliseconds: 400, forGeneration: request.generation)
                 }
             }
         }
@@ -1218,18 +1257,29 @@ final class AppState: ObservableObject {
 
     private func scheduleFullQualityRefine(
         immediate: Bool,
-        delayMilliseconds: Int = 250,
+        delayMilliseconds: Int = 400,
         forGeneration existingGeneration: UInt64? = nil
     ) {
         guard activeModule == .develop,
               needsFullQuality,
               !isCropToolActive,
               let photo = activePhoto else { return }
+
+        let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
+        let key = FullQualityKey(
+            photoID: photo.id,
+            settings: effectiveSettings,
+            showBeforeAfter: showBeforeAfter
+        )
+        if fullQualityRenderedKey == key && renderedImage != nil {
+            return
+        }
+
         fullRenderTask?.cancel()
 
         let generation = existingGeneration ?? renderGeneration
         let targetPhotoID = photo.id
-        let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
+        let needsHistogram = (self.histogram == nil)
 
         fullRenderTask = Task { [weak self] in
             guard let self else { return }
@@ -1262,7 +1312,9 @@ final class AppState: ObservableObject {
                     let ciImage = try pipeline.render(effectiveSettings, quality: .full)
                     if Task.isCancelled { return (nil, .zero, nil) }
                     let cgImage = RenderContext.shared.makeCGImage(ciImage)
-                    let hist = HistogramCalculator.compute(ciImage, context: .shared)
+                    let hist: Histogram? = needsHistogram
+                        ? HistogramCalculator.compute(ciImage, context: .shared)
+                        : nil
                     return (cgImage, ciImage.extent.size, hist)
                 } catch {
                     return (nil, .zero, nil)
@@ -1279,6 +1331,7 @@ final class AppState: ObservableObject {
             }
 
             if let cg = output.0 {
+                self.fullQualityRenderedKey = key
                 self.renderedImage = cg
                 self.renderedImageSize = output.1
             }
