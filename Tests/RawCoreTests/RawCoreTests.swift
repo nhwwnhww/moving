@@ -476,18 +476,36 @@ final class RawCoreTests: XCTestCase {
         XCTAssertEqual(cg.width, Int(cachedCI.extent.width.rounded()))
         XCTAssertEqual(cg.height, Int(cachedCI.extent.height.rounded()))
 
-        // Also inspect as-shot unedited half-size image for color balance & shadow floor
+        // Also inspect as-shot unedited half-size image for Canon DPP tonal match & color balance
         var asShotOpts = RawDecodeOptions()
         asShotOpts.scaleFactor = 0.25
         let asShotCI = try source.makeImage(options: asShotOpts)
         let asShotCG = try XCTUnwrap(ctx.createCGImage(asShotCI, from: asShotCI.extent, format: .RGBA8, colorSpace: srgb))
         let stats = computeRGBAStats(from: asShotCG)
-        print("As-shot R6 V stats: avgR=\(String(format: "%.1f", stats.avgR)), avgG=\(String(format: "%.1f", stats.avgG)), avgB=\(String(format: "%.1f", stats.avgB)), p01Luma=\(String(format: "%.1f", stats.p01Luma))")
+        print("As-shot R6 V stats (\(sampleURL.lastPathComponent)): avg=(\(String(format: "%.1f", stats.avgR)), \(String(format: "%.1f", stats.avgG)), \(String(format: "%.1f", stats.avgB))), p01=\(String(format: "%.1f", stats.p01Luma)), p10=\(String(format: "%.1f", stats.p10Luma)), p50=\(String(format: "%.1f", stats.p50Luma)), p90=\(String(format: "%.1f", stats.p90Luma)), p99=\(String(format: "%.1f", stats.p99Luma))")
 
-        XCTAssertGreaterThan(stats.avgG, 5.0)
+        XCTAssertGreaterThanOrEqual(stats.avgG, 95.0)
+        XCTAssertLessThanOrEqual(stats.avgG, 135.0)
+        XCTAssertGreaterThanOrEqual(stats.p50Luma, 105.0)
+        XCTAssertLessThanOrEqual(stats.p50Luma, 145.0)
+        XCTAssertGreaterThanOrEqual(stats.p10Luma, 25.0)
+        XCTAssertLessThanOrEqual(stats.p10Luma, 60.0)
+        XCTAssertLessThan(stats.p99Luma, 235.0, "Highlights should roll off cleanly without blowing out")
         XCTAssertLessThan(stats.avgR, stats.avgG * 1.35, "Red channel should not show purple cast over green")
         XCTAssertLessThan(stats.avgB, stats.avgG * 1.35, "Blue channel should not show purple cast over green")
         XCTAssertLessThan(stats.p01Luma, 30.0, "Dark shadow pixels should be near black, not lifted to ~20%")
+
+        // Log stats on sibling CR3s in same folder if present (1J5A0815.CR3, 1J5A0822.CR3)
+        for siblingName in ["1J5A0815.CR3", "1J5A0822.CR3"] {
+            let siblingURL = sampleURL.deletingLastPathComponent().appendingPathComponent(siblingName)
+            if FileManager.default.fileExists(atPath: siblingURL.path),
+               let sibSource = try? RawImageSource(url: siblingURL),
+               let sibCI = try? sibSource.makeImage(options: asShotOpts),
+               let sibCG = ctx.createCGImage(sibCI, from: sibCI.extent, format: .RGBA8, colorSpace: srgb) {
+                let s = computeRGBAStats(from: sibCG)
+                print("Sibling \(siblingName): avg=(\(String(format: "%.1f", s.avgR)), \(String(format: "%.1f", s.avgG)), \(String(format: "%.1f", s.avgB))), p10=\(String(format: "%.1f", s.p10Luma)), p50=\(String(format: "%.1f", s.p50Luma)), p90=\(String(format: "%.1f", s.p90Luma)), p99=\(String(format: "%.1f", s.p99Luma))")
+            }
+        }
 
         let blackInfo = try XCTUnwrap(LibRawDecoder.inspectBlackLevelsAfterProcess(url: sampleURL))
         print("LibRaw black levels: initialBlack=\(blackInfo.initialBlack), initialCBlack=\(blackInfo.initialCBlack), measured=\(blackInfo.measuredBlack ?? -1), userBlack=\(blackInfo.userBlack), finalBlack=\(blackInfo.finalBlack), finalCBlack=\(blackInfo.finalCBlack)")
@@ -628,7 +646,18 @@ final class RawCoreTests: XCTestCase {
         return (pixels[idx], pixels[idx + 1], pixels[idx + 2])
     }
 
-    private func computeRGBAStats(from cgImage: CGImage) -> (avgR: Double, avgG: Double, avgB: Double, p01Luma: Double) {
+    private struct RGBAStats {
+        let avgR: Double
+        let avgG: Double
+        let avgB: Double
+        let p01Luma: Double
+        let p10Luma: Double
+        let p50Luma: Double
+        let p90Luma: Double
+        let p99Luma: Double
+    }
+
+    private func computeRGBAStats(from cgImage: CGImage) -> RGBAStats {
         let w = cgImage.width
         let h = cgImage.height
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
@@ -663,8 +692,20 @@ final class RawCoreTests: XCTestCase {
             }
         }
         lumas.sort()
-        let p01Index = max(0, min(lumas.count - 1, Int(Double(lumas.count) * 0.01)))
-        return (sumR / Double(count), sumG / Double(count), sumB / Double(count), lumas[p01Index])
+        func pct(_ p: Double) -> Double {
+            let idx = max(0, min(lumas.count - 1, Int(Double(lumas.count - 1) * p)))
+            return lumas[idx]
+        }
+        return RGBAStats(
+            avgR: sumR / Double(count),
+            avgG: sumG / Double(count),
+            avgB: sumB / Double(count),
+            p01Luma: pct(0.01),
+            p10Luma: pct(0.10),
+            p50Luma: pct(0.50),
+            p90Luma: pct(0.90),
+            p99Luma: pct(0.99)
+        )
     }
 
     private func assertPixelIsReddish(_ cgImage: CGImage, x: Int, y: Int, file: StaticString = #filePath, line: UInt = #line) {

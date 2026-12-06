@@ -17,6 +17,7 @@ enum LibRawDecoder {
         let fNumber: Double?
         let focalLength: Double?
         let captureDate: Date?
+        let wbHeadroomEV: Double
     }
 
     static func probe(url: URL) -> ProbeResult? {
@@ -55,6 +56,23 @@ enum LibRawDecoder {
         let focalLength = other.focal_len > 0 ? Double(other.focal_len) : nil
         let captureDate = other.timestamp > 0 ? Date(timeIntervalSince1970: TimeInterval(other.timestamp)) : nil
 
+        let camMul = raw.pointee.color.cam_mul
+        let g1 = camMul.1
+        let g3 = camMul.3
+        let greenMul: Float
+        if g1 > 0 && g3 > 0 {
+            greenMul = (g1 + g3) * 0.5
+        } else {
+            greenMul = max(g1, g3)
+        }
+        let maxMul = max(camMul.0, camMul.1, camMul.2, camMul.3)
+        let wbHeadroomEV: Double
+        if greenMul > 0 && maxMul > greenMul {
+            wbHeadroomEV = min(2.0, max(0.0, log2(Double(maxMul / greenMul))))
+        } else {
+            wbHeadroomEV = 0.0
+        }
+
         return ProbeResult(
             pixelWidth: width,
             pixelHeight: height,
@@ -67,7 +85,8 @@ enum LibRawDecoder {
             exposureTime: exposureTime,
             fNumber: fNumber,
             focalLength: focalLength,
-            captureDate: captureDate
+            captureDate: captureDate,
+            wbHeadroomEV: wbHeadroomEV
         )
     }
 

@@ -20,6 +20,7 @@ public final class RawImageSource: @unchecked Sendable {
     public let nativeDecodeFailureReason: String?
 
     private let backend: DecodeBackend
+    private let libRawBaselineEV: Double
     private let embeddedJPEGData: Data?
     private let libRawCacheLock = NSLock()
     private var cachedHalfLibRawImage: CIImage?
@@ -67,6 +68,7 @@ public final class RawImageSource: @unchecked Sendable {
                let rawFilter {
                 self.mode = .nativeRAW
                 self.backend = .appleCIRAW
+                self.libRawBaselineEV = 0.0
                 self.orientation = resolvedOrientation
                 self.asShotTemperature = Double(rawFilter.neutralTemperature)
                 self.asShotTint = Double(rawFilter.neutralTint)
@@ -119,6 +121,9 @@ public final class RawImageSource: @unchecked Sendable {
                 var merged = extractedMeta.mergingMissing(from: probeMeta)
                 merged.pixelWidth = probe.pixelWidth
                 merged.pixelHeight = probe.pixelHeight
+                let isCanon = (merged.cameraMake ?? "").localizedCaseInsensitiveContains("canon")
+                    || (merged.cameraModel ?? "").localizedCaseInsensitiveContains("canon")
+                self.libRawBaselineEV = probe.wbHeadroomEV + (isCanon ? 1.15 : 0.85)
                 self.metadata = merged
                 return
             }
@@ -196,6 +201,7 @@ public final class RawImageSource: @unchecked Sendable {
                 )
                 self.mode = .embeddedPreview
                 self.backend = .embeddedPreview
+                self.libRawBaselineEV = 0.0
                 self.asShotTemperature = nil
                 self.asShotTint = nil
                 self.embeddedJPEGData = jpegData
@@ -225,6 +231,7 @@ public final class RawImageSource: @unchecked Sendable {
                 )
                 self.mode = .embeddedPreview
                 self.backend = .embeddedPreview
+                self.libRawBaselineEV = 0.0
                 self.asShotTemperature = nil
                 self.asShotTint = nil
                 self.embeddedJPEGData = nil
@@ -257,6 +264,7 @@ public final class RawImageSource: @unchecked Sendable {
         self.orientation = resolvedOrientation
         self.mode = .bitmap
         self.backend = .bitmap
+        self.libRawBaselineEV = 0.0
         self.asShotTemperature = nil
         self.asShotTint = nil
         self.nativeDecodeFailureReason = nil
@@ -342,9 +350,12 @@ public final class RawImageSource: @unchecked Sendable {
                 }
             }
 
-            if options.exposure != 0 {
-                image = Self.exposureAdjusted(image, ev: options.exposure)
+            let totalEV = libRawBaselineEV + options.exposure
+            if abs(totalEV) > 1e-6 {
+                image = Self.exposureAdjusted(image, ev: totalEV)
             }
+
+            image = Self.applyCanonStandardFilmicCurve(image)
 
             if let lumNR = options.luminanceNoiseReduction, lumNR > 0.001,
                let nr = CIFilter(name: "CINoiseReduction") {
@@ -399,9 +410,12 @@ public final class RawImageSource: @unchecked Sendable {
             if clampedScale < 1.0 {
                 image = Self.scaled(image, by: clampedScale)
             }
-            if options.exposure != 0 {
-                image = Self.exposureAdjusted(image, ev: options.exposure)
+            let totalEV = libRawBaselineEV + options.exposure
+            if abs(totalEV) > 1e-6 {
+                image = Self.exposureAdjusted(image, ev: totalEV)
             }
+
+            image = Self.applyCanonStandardFilmicCurve(image)
             return image
 
         case .bitmap:
@@ -412,9 +426,12 @@ public final class RawImageSource: @unchecked Sendable {
             if clampedScale < 1.0 {
                 image = Self.scaled(image, by: clampedScale)
             }
-            if options.exposure != 0 {
-                image = Self.exposureAdjusted(image, ev: options.exposure)
+            let totalEV = libRawBaselineEV + options.exposure
+            if abs(totalEV) > 1e-6 {
+                image = Self.exposureAdjusted(image, ev: totalEV)
             }
+
+            image = Self.applyCanonStandardFilmicCurve(image)
             return image
         }
     }
@@ -572,6 +589,26 @@ public final class RawImageSource: @unchecked Sendable {
         filter.setValue(image, forKey: kCIInputImageKey)
         filter.setValue(ev, forKey: kCIInputEVKey)
         return filter.outputImage ?? image
+    }
+
+    private static func applyCanonStandardFilmicCurve(_ image: CIImage) -> CIImage {
+        // Apply Canon Standard S-curve in perceptual sRGB space, then return to linear working space.
+        guard let toSRGB = CIFilter(name: "CILinearToSRGBToneCurve") else { return image }
+        toSRGB.setValue(image, forKey: kCIInputImageKey)
+        guard let srgbImage = toSRGB.outputImage else { return image }
+
+        guard let curve = CIFilter(name: "CIToneCurve") else { return image }
+        curve.setValue(srgbImage, forKey: kCIInputImageKey)
+        curve.setValue(CIVector(x: 0.00, y: 0.00), forKey: "inputPoint0")
+        curve.setValue(CIVector(x: 0.22, y: 0.14), forKey: "inputPoint1")
+        curve.setValue(CIVector(x: 0.50, y: 0.50), forKey: "inputPoint2")
+        curve.setValue(CIVector(x: 0.78, y: 0.82), forKey: "inputPoint3")
+        curve.setValue(CIVector(x: 1.00, y: 1.00), forKey: "inputPoint4")
+        guard let curvedSRGB = curve.outputImage else { return image }
+
+        guard let toLinear = CIFilter(name: "CISRGBToneCurveToLinear") else { return image }
+        toLinear.setValue(curvedSRGB, forKey: kCIInputImageKey)
+        return toLinear.outputImage ?? image
     }
 }
 
