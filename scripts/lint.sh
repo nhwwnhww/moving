@@ -45,4 +45,22 @@ done
 grep -q 'setActivationPolicy(\.regular)' Sources/RawLabApp/RawLabApp.swift || \
     fail "Sources/RawLabApp/RawLabApp.swift must call NSApplication.shared.setActivationPolicy(.regular)."
 
+# 8. Contract prose must stay pruned (compile-time ContractEnforcementTests replaces docs/CONTRACT.md)
+if [ -f docs/CONTRACT.md ]; then
+    fail "docs/CONTRACT.md must not exist; enforce public contracts in Tests/IntegrationTests/ContractEnforcementTests.swift."
+fi
+
+# 9. Every modal sheet flag declared in AppState.swift must be guarded in KeyboardHandler.swift
+while IFS= read -r flag; do
+    [ -z "$flag" ] && continue
+    grep -q "$flag" Sources/RawLabApp/Views/KeyboardHandler.swift || \
+        fail "Modal sheet flag '$flag' in AppState.swift must be guarded in KeyboardHandler.swift."
+done < <(grep -oE 'is[A-Za-z0-9_]+Presented' Sources/RawLabApp/State/AppState.swift | sort -u)
+
+# 10. No force-try (`try!`) in RawCore or EditEngine
+if grep -rnE '\btry!' Sources/RawCore Sources/EditEngine >/dev/null 2>&1; then
+    grep -rnE '\btry!' Sources/RawCore Sources/EditEngine >&2
+    fail "Sources/RawCore and Sources/EditEngine must not use force-try (try!)."
+fi
+
 echo "lint.sh: all architectural and safety checks passed."

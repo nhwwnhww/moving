@@ -112,4 +112,30 @@ final class ContractEnforcementTests: XCTestCase {
         let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         XCTAssertEqual(process.terminationStatus, 0, "lint.sh failed:\n\(output)")
     }
+
+    func testHistogramOutputInvariants() {
+        let empty = HistogramCalculator.compute(CIImage.empty())
+        XCTAssertEqual(empty.luminance.count, 256)
+        XCTAssertTrue(empty.luminance.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
+
+        let solid = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1.0))
+            .cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
+        let hist = HistogramCalculator.compute(solid)
+        XCTAssertEqual(hist.red.count, 256)
+        XCTAssertEqual(hist.green.count, 256)
+        XCTAssertEqual(hist.blue.count, 256)
+        XCTAssertEqual(hist.luminance.count, 256)
+        for bins in [hist.red, hist.green, hist.blue, hist.luminance] {
+            XCTAssertTrue(bins.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
+        }
+    }
+
+    func testEditSettingsDefaultInvariants() {
+        let s = EditSettings.default
+        XCTAssertTrue(s.isDefault)
+        XCTAssertTrue((-5.0...5.0).contains(s.exposure))
+        for v in [s.contrast, s.highlights, s.shadows, s.whites, s.blacks, s.texture, s.clarity, s.dehaze, s.vibrance, s.saturation] {
+            XCTAssertTrue(v.isFinite && (-100.0...100.0).contains(v))
+        }
+    }
 }
