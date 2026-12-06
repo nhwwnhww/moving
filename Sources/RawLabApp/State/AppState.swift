@@ -23,7 +23,18 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var isZoomedTo100: Bool = false
+    @Published var isZoomedTo100: Bool = false {
+        didSet {
+            if oldValue != isZoomedTo100 {
+                if isZoomedTo100 && activeModule == .develop && !isCropToolActive {
+                    scheduleFullQualityRefine(immediate: true)
+                } else if !isZoomedTo100 {
+                    fullRenderTask?.cancel()
+                    fullRenderTask = nil
+                }
+            }
+        }
+    }
     @Published var showBeforeAfter: Bool = false {
         didSet {
             if oldValue != showBeforeAfter {
@@ -58,9 +69,21 @@ final class AppState: ObservableObject {
         }
     }
 
+    private struct PendingRenderRequest {
+        let photo: PhotoItem
+        let settings: EditSettings
+        let uncropped: Bool
+        let maxPixelSize: Int
+        let isInteractiveDrag: Bool
+        let generation: UInt64
+    }
+
     private var dragBaselineSettings: EditSettings?
     private var isDraggingSlider: Bool = false
-    private var previewRenderTask: Task<Void, Never>?
+    private var pendingRenderRequest: PendingRenderRequest?
+    private var isPreviewRenderInFlight: Bool = false
+    private var previewLoopTask: Task<Void, Never>?
+    private var previewLoopID: UUID?
     private var fullRenderTask: Task<Void, Never>?
     private var renderGeneration: UInt64 = 0
     private var lastHistogramTime: CFAbsoluteTime = 0
@@ -337,16 +360,25 @@ final class AppState: ObservableObject {
         if !selectedPhotoIDs.contains(item.id) {
             selectedPhotoIDs = [item.id]
         }
+        let photoChanged = activePhotoID != item.id
         activePhotoID = item.id
-        setModule(.develop)
+        if activeModule == .develop && photoChanged {
+            onActivePhotoChanged()
+        } else {
+            setModule(.develop)
+        }
     }
 
     func setModule(_ module: AppModule) {
         guard activeModule != module else { return }
         activeModule = module
         if module == .develop {
+            cancelRenders()
             isZoomedTo100 = false
             showBeforeAfter = false
+            renderedImage = nil
+            renderedImageSize = .zero
+            histogram = nil
             if activePhotoID == nil, let first = filteredPhotos.first ?? photos.first {
                 activePhotoID = first.id
                 selectedPhotoIDs = [first.id]
@@ -393,10 +425,12 @@ final class AppState: ObservableObject {
     private func onActivePhotoChanged() {
         dragBaselineSettings = nil
         isDraggingSlider = false
+        cancelRenders()
         isZoomedTo100 = false
         showBeforeAfter = false
         if activeModule == .develop {
             renderedImage = nil
+            renderedImageSize = .zero
             histogram = nil
             scheduleRender(immediatePreview: true)
         }
@@ -508,7 +542,9 @@ final class AppState: ObservableObject {
                 photo.recordHistory(label: label, newSettings: photo.settings)
                 scheduleSidecarSave(for: photo)
             }
-            scheduleFullQualityRefine()
+            if activeModule == .develop {
+                scheduleRender(immediatePreview: true)
+            }
         }
     }
 
@@ -793,134 +829,208 @@ final class AppState: ObservableObject {
     // MARK: - Async Rendering Pipeline
 
     func cancelRenders() {
-        previewRenderTask?.cancel()
+        renderGeneration &+= 1
+        pendingRenderRequest = nil
+        previewLoopID = nil
+        previewLoopTask?.cancel()
+        previewLoopTask = nil
+        isPreviewRenderInFlight = false
         fullRenderTask?.cancel()
-        previewRenderTask = nil
         fullRenderTask = nil
         isRendering = false
+    }
+
+    private func fittedLongEdge(for photo: PhotoItem, settings: EditSettings) -> Int {
+        if let native = photo.source?.nativeSize, native.width > 0, native.height > 0 {
+            let turns = ((settings.crop.quarterTurns % 4) + 4) % 4
+            let oriented = (turns % 2 == 1)
+                ? CGSize(width: native.height, height: native.width)
+                : native
+            let fitScale = min(
+                max(1, canvasPixelSize.width) / oriented.width,
+                max(1, canvasPixelSize.height) / oriented.height
+            )
+            let fittedLong = Int((max(oriented.width, oriented.height) * fitScale).rounded())
+            return max(640, min(2400, fittedLong))
+        }
+        let maxDim = Int(max(canvasPixelSize.width, canvasPixelSize.height))
+        return max(640, min(2400, maxDim))
     }
 
     func scheduleRender(immediatePreview: Bool) {
         guard activeModule == .develop, let photo = activePhoto else { return }
 
-        previewRenderTask?.cancel()
         fullRenderTask?.cancel()
+        fullRenderTask = nil
         renderGeneration &+= 1
         let generation = renderGeneration
-        let targetPhotoID = photo.id
+
         let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
         let uncropped = isCropToolActive && !showBeforeAfter
+        let fitted = fittedLongEdge(for: photo, settings: effectiveSettings)
+        let isDrag = isDraggingSlider && !immediatePreview
+        let maxPixelSize = isDrag ? min(fitted, 1024) : fitted
 
-        let previewMaxPixelSize: Int = {
-            if let native = photo.source?.nativeSize, native.width > 0, native.height > 0 {
-                let turns = ((effectiveSettings.crop.quarterTurns % 4) + 4) % 4
-                let oriented = (turns % 2 == 1)
-                    ? CGSize(width: native.height, height: native.width)
-                    : native
-                let fitScale = min(
-                    max(1, canvasPixelSize.width) / oriented.width,
-                    max(1, canvasPixelSize.height) / oriented.height
-                )
-                let fittedLong = Int((max(oriented.width, oriented.height) * fitScale).rounded())
-                return max(640, min(2400, fittedLong))
-            }
-            let maxDim = Int(max(canvasPixelSize.width, canvasPixelSize.height))
-            return max(640, min(2400, maxDim))
-        }()
+        pendingRenderRequest = PendingRenderRequest(
+            photo: photo,
+            settings: effectiveSettings,
+            uncropped: uncropped,
+            maxPixelSize: maxPixelSize,
+            isInteractiveDrag: isDrag,
+            generation: generation
+        )
 
-        previewRenderTask = Task { [weak self] in
+        if !isPreviewRenderInFlight {
+            startPreviewLoop()
+        }
+    }
+
+    private func startPreviewLoop() {
+        let loopID = UUID()
+        previewLoopID = loopID
+        isPreviewRenderInFlight = true
+        previewLoopTask?.cancel()
+
+        previewLoopTask = Task { [weak self] in
             guard let self else { return }
-            if !immediatePreview {
-                do {
-                    try await Task.sleep(for: .milliseconds(20))
-                } catch {
-                    return
+            defer {
+                if self.previewLoopID == loopID {
+                    self.isPreviewRenderInFlight = false
+                    self.previewLoopTask = nil
+                    self.previewLoopID = nil
                 }
             }
-            guard !Task.isCancelled, self.renderGeneration == generation else { return }
 
-            guard let pipeline = await self.ensureSourceLoaded(for: photo) else {
-                self.isRendering = false
-                return
-            }
-            guard !Task.isCancelled, self.renderGeneration == generation else { return }
+            while !Task.isCancelled, self.previewLoopID == loopID {
+                guard let request = self.pendingRenderRequest else { break }
+                self.pendingRenderRequest = nil
 
-            self.isRendering = true
+                guard self.activeModule == .develop,
+                      self.activePhotoID == request.photo.id else {
+                    continue
+                }
 
-            let now = CFAbsoluteTimeGetCurrent()
-            let shouldComputeHistogram = (now - self.lastHistogramTime) >= 0.1 || immediatePreview
-            if shouldComputeHistogram {
-                self.lastHistogramTime = now
-            }
+                if !request.isInteractiveDrag && self.renderedImage == nil {
+                    self.isRendering = true
+                }
 
-            let output = await Task.detached(priority: .userInitiated) { () -> (CGImage?, CGSize, Histogram?) in
-                if Task.isCancelled { return (nil, .zero, nil) }
-                do {
-                    let quality = RenderQuality.preview(maxPixelSize: previewMaxPixelSize)
-                    let ciImage = uncropped
-                        ? try pipeline.renderUncropped(effectiveSettings, quality: quality)
-                        : try pipeline.render(effectiveSettings, quality: quality)
+                guard let pipeline = await self.ensureSourceLoaded(for: request.photo) else {
+                    if self.previewLoopID == loopID && self.isRendering {
+                        self.isRendering = false
+                    }
+                    continue
+                }
+
+                guard !Task.isCancelled,
+                      self.previewLoopID == loopID,
+                      self.activeModule == .develop,
+                      self.activePhotoID == request.photo.id else {
+                    if self.previewLoopID == loopID && self.isRendering {
+                        self.isRendering = false
+                    }
+                    continue
+                }
+
+                let now = CFAbsoluteTimeGetCurrent()
+                let shouldComputeHistogram = !request.isInteractiveDrag || (now - self.lastHistogramTime) >= 0.15
+                if shouldComputeHistogram {
+                    self.lastHistogramTime = now
+                }
+
+                let effectiveSettings = request.settings
+                let uncropped = request.uncropped
+                let maxPixelSize = request.maxPixelSize
+
+                let output = await Task.detached(priority: .userInitiated) { () -> (CGImage?, CGSize, Histogram?) in
                     if Task.isCancelled { return (nil, .zero, nil) }
-                    let cgImage = RenderContext.shared.makeCGImage(ciImage)
-                    let hist: Histogram? = shouldComputeHistogram
-                        ? HistogramCalculator.compute(ciImage, context: .shared)
-                        : nil
-                    let size = ciImage.extent.size
-                    return (cgImage, size, hist)
-                } catch {
-                    return (nil, .zero, nil)
+                    do {
+                        let quality = RenderQuality.preview(maxPixelSize: maxPixelSize)
+                        let ciImage = uncropped
+                            ? try pipeline.renderUncropped(effectiveSettings, quality: quality)
+                            : try pipeline.render(effectiveSettings, quality: quality)
+                        if Task.isCancelled { return (nil, .zero, nil) }
+                        let cgImage = RenderContext.shared.makeCGImage(ciImage)
+                        let hist: Histogram? = shouldComputeHistogram
+                            ? HistogramCalculator.compute(ciImage, context: .shared)
+                            : nil
+                        let size = ciImage.extent.size
+                        return (cgImage, size, hist)
+                    } catch {
+                        return (nil, .zero, nil)
+                    }
+                }.value
+
+                guard !Task.isCancelled,
+                      self.previewLoopID == loopID,
+                      self.activeModule == .develop,
+                      self.activePhotoID == request.photo.id else {
+                    continue
                 }
-            }.value
 
-            guard !Task.isCancelled,
-                  self.renderGeneration == generation,
-                  self.activePhotoID == targetPhotoID else { return }
+                if let pending = self.pendingRenderRequest, pending.photo.id != request.photo.id {
+                    continue
+                }
 
-            if let cg = output.0 {
-                self.renderedImage = cg
-                self.renderedImageSize = output.1
-            }
-            if let hist = output.2 {
-                self.histogram = hist
-            }
-            self.isRendering = false
+                if let cg = output.0 {
+                    self.renderedImage = cg
+                    self.renderedImageSize = output.1
+                }
+                if let hist = output.2 {
+                    self.histogram = hist
+                }
+                if self.isRendering {
+                    self.isRendering = false
+                }
 
-            if !self.isDraggingSlider {
-                self.scheduleFullQualityRefine(forGeneration: generation)
+                if self.pendingRenderRequest == nil &&
+                    !self.isDraggingSlider &&
+                    self.isZoomedTo100 &&
+                    !self.isCropToolActive {
+                    self.scheduleFullQualityRefine(immediate: false, forGeneration: request.generation)
+                }
             }
         }
     }
 
-    private func scheduleFullQualityRefine(forGeneration existingGeneration: UInt64? = nil) {
-        guard activeModule == .develop, let photo = activePhoto else { return }
+    private func scheduleFullQualityRefine(immediate: Bool, forGeneration existingGeneration: UInt64? = nil) {
+        guard activeModule == .develop,
+              isZoomedTo100,
+              !isCropToolActive,
+              let photo = activePhoto else { return }
         fullRenderTask?.cancel()
 
         let generation = existingGeneration ?? renderGeneration
         let targetPhotoID = photo.id
         let effectiveSettings = showBeforeAfter ? EditSettings.default : photo.settings
-        let uncropped = isCropToolActive && !showBeforeAfter
 
         fullRenderTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-            } catch {
-                return
+            if !immediate {
+                do {
+                    try await Task.sleep(for: .milliseconds(300))
+                } catch {
+                    return
+                }
             }
             guard !Task.isCancelled,
                   !self.isDraggingSlider,
+                  self.isZoomedTo100,
+                  !self.isCropToolActive,
+                  self.activeModule == .develop,
                   self.renderGeneration == generation,
                   self.activePhotoID == targetPhotoID else { return }
 
             guard let pipeline = await self.ensureSourceLoaded(for: photo) else { return }
-            guard !Task.isCancelled, self.renderGeneration == generation else { return }
+            guard !Task.isCancelled,
+                  self.renderGeneration == generation,
+                  self.activePhotoID == targetPhotoID else { return }
 
-            let output = await Task.detached(priority: .utility) { () -> (CGImage?, CGSize, Histogram?) in
+            self.isRendering = true
+
+            let output = await Task.detached(priority: .userInitiated) { () -> (CGImage?, CGSize, Histogram?) in
                 if Task.isCancelled { return (nil, .zero, nil) }
                 do {
-                    let ciImage = uncropped
-                        ? try pipeline.renderUncropped(effectiveSettings, quality: .full)
-                        : try pipeline.render(effectiveSettings, quality: .full)
+                    let ciImage = try pipeline.render(effectiveSettings, quality: .full)
                     if Task.isCancelled { return (nil, .zero, nil) }
                     let cgImage = RenderContext.shared.makeCGImage(ciImage)
                     let hist = HistogramCalculator.compute(ciImage, context: .shared)
@@ -932,7 +1042,12 @@ final class AppState: ObservableObject {
 
             guard !Task.isCancelled,
                   self.renderGeneration == generation,
-                  self.activePhotoID == targetPhotoID else { return }
+                  self.activePhotoID == targetPhotoID else {
+                if self.activePhotoID == targetPhotoID && self.isRendering {
+                    self.isRendering = false
+                }
+                return
+            }
 
             if let cg = output.0 {
                 self.renderedImage = cg
@@ -941,6 +1056,7 @@ final class AppState: ObservableObject {
             if let hist = output.2 {
                 self.histogram = hist
             }
+            self.isRendering = false
         }
     }
 
