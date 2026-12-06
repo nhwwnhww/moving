@@ -55,6 +55,7 @@ RAWLAB_SAMPLE_CR3=/path/to/sample.CR3 swift test --disable-sandbox --filter Inte
 - `Z` — Toggle Fit / 100% zoom (in Develop)
 - `\` — Toggle Before / After (in Develop)
 - `Cmd+]` / `Cmd+[` — Rotate 90° clockwise / counter-clockwise
+- `Delete` / `Cmd+Delete` — Delete selected photos (choose **Remove from Library** or **Move to Trash**; also **Delete Rejected** in Library toolbar / Photo menu and right-click context menu)
 - `Cmd+O` — Import folder or photos (also supports drag-and-drop onto the window)
 - `Cmd+Z` / `Cmd+Shift+Z` — Undo / Redo (per photo)
 - `Cmd+Shift+C` / `Cmd+Shift+V` — Copy / Paste edit settings

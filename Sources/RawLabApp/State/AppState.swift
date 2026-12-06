@@ -34,6 +34,9 @@ final class AppState: ObservableObject {
 
     @Published var copiedSettings: EditSettings?
     @Published var isExportSheetPresented: Bool = false
+    @Published var pendingDeletePhotos: [PhotoItem] = []
+    @Published var pendingDeleteTitle: String = ""
+    @Published var isDeleteConfirmationPresented: Bool = false
     @Published var isImporting: Bool = false
     @Published var statusMessage: String?
 
@@ -97,6 +100,22 @@ final class AppState: ObservableObject {
         if !selected.isEmpty { return selected }
         if let active = activePhoto { return [active] }
         return []
+    }
+
+    var rejectedPhotos: [PhotoItem] {
+        photos.filter { $0.flag == .reject }
+    }
+
+    var hasRejectedPhotos: Bool {
+        photos.contains { $0.flag == .reject }
+    }
+
+    func contextTargets(for photo: PhotoItem) -> [PhotoItem] {
+        if selectedPhotoIDs.contains(photo.id) {
+            let selected = photos.filter { selectedPhotoIDs.contains($0.id) }
+            if !selected.isEmpty { return selected }
+        }
+        return [photo]
     }
 
     // MARK: - Import
@@ -598,6 +617,157 @@ final class AppState: ObservableObject {
             scheduleRender(immediatePreview: true)
         }
         showToast(label)
+    }
+
+    // MARK: - Delete (Remove from Library / Move to Trash)
+
+    func requestDeleteSelectedPhotos() {
+        let targets = targetPhotosForBatchAction
+        guard !targets.isEmpty else { return }
+        requestDeletePhotos(targets)
+    }
+
+    func requestDeleteRejectedPhotos() {
+        let rejected = rejectedPhotos
+        guard !rejected.isEmpty else {
+            showToast("No rejected photos")
+            return
+        }
+        let title = rejected.count == 1
+            ? "Delete 1 Rejected Photo?"
+            : "Delete \(rejected.count) Rejected Photos?"
+        presentDeleteConfirmation(for: rejected, title: title)
+    }
+
+    func requestDeletePhotos(_ targets: [PhotoItem]) {
+        guard !targets.isEmpty else { return }
+        let title = targets.count == 1
+            ? "Delete \"\(targets[0].filename)\"?"
+            : "Delete \(targets.count) Photos?"
+        presentDeleteConfirmation(for: targets, title: title)
+    }
+
+    private func presentDeleteConfirmation(for targets: [PhotoItem], title: String) {
+        pendingDeletePhotos = targets
+        pendingDeleteTitle = title
+        isDeleteConfirmationPresented = true
+    }
+
+    func cancelPendingDelete() {
+        pendingDeletePhotos = []
+        pendingDeleteTitle = ""
+        isDeleteConfirmationPresented = false
+    }
+
+    func removePhotosFromLibrary(_ targets: [PhotoItem]) {
+        guard !targets.isEmpty else {
+            cancelPendingDelete()
+            return
+        }
+        for target in targets {
+            sidecarSaveTasks[target.url]?.cancel()
+            sidecarSaveTasks.removeValue(forKey: target.url)
+        }
+        finalizeRemoval(of: targets)
+        cancelPendingDelete()
+        showToast("Removed \(targets.count) photo\(targets.count == 1 ? "" : "s") from library")
+    }
+
+    func movePhotosToTrash(_ targets: [PhotoItem]) {
+        guard !targets.isEmpty else {
+            cancelPendingDelete()
+            return
+        }
+
+        let fm = FileManager.default
+        var trashed: [PhotoItem] = []
+        var firstError: String?
+
+        for target in targets {
+            sidecarSaveTasks[target.url]?.cancel()
+            sidecarSaveTasks.removeValue(forKey: target.url)
+
+            do {
+                try fm.trashItem(at: target.url, resultingItemURL: nil)
+                trashed.append(target)
+
+                let sidecarURL = SidecarStore.sidecarURL(for: target.url)
+                if fm.fileExists(atPath: sidecarURL.path) {
+                    try? fm.trashItem(at: sidecarURL, resultingItemURL: nil)
+                }
+            } catch {
+                if firstError == nil {
+                    firstError = "\(target.filename): \(error.localizedDescription)"
+                }
+            }
+        }
+
+        if !trashed.isEmpty {
+            finalizeRemoval(of: trashed)
+        }
+        cancelPendingDelete()
+
+        if let firstError {
+            if trashed.isEmpty {
+                showToast("Could not move to Trash: \(firstError)")
+            } else {
+                showToast("Moved \(trashed.count) to Trash; failed: \(firstError)")
+            }
+        } else {
+            showToast("Moved \(trashed.count) photo\(trashed.count == 1 ? "" : "s") to Trash")
+        }
+    }
+
+    private func finalizeRemoval(of targets: [PhotoItem]) {
+        let targetIDs = Set(targets.map(\.id))
+        let currentList = filteredPhotos
+
+        var nextActiveID: URL? = activePhotoID
+        let activeWasRemoved = activePhotoID.map { targetIDs.contains($0) } ?? false
+
+        if activeWasRemoved {
+            if let oldID = activePhotoID,
+               let oldIdx = currentList.firstIndex(where: { $0.id == oldID }) {
+                let after = currentList[(oldIdx + 1)...].first(where: { !targetIDs.contains($0.id) })
+                let before = currentList[..<oldIdx].last(where: { !targetIDs.contains($0.id) })
+                nextActiveID = after?.id ?? before?.id
+            } else {
+                nextActiveID = currentList.first(where: { !targetIDs.contains($0.id) })?.id
+            }
+            if nextActiveID == nil && activeModule == .develop {
+                nextActiveID = photos.first(where: { !targetIDs.contains($0.id) })?.id
+            }
+        }
+
+        photos.removeAll { targetIDs.contains($0.id) }
+        selectedPhotoIDs.subtract(targetIDs)
+
+        if activeWasRemoved {
+            dragBaselineSettings = nil
+            isDraggingSlider = false
+            cancelRenders()
+            activePhotoID = nextActiveID
+            if let nextActiveID, selectedPhotoIDs.isEmpty {
+                selectedPhotoIDs = [nextActiveID]
+            }
+            if activePhotoID == nil {
+                renderedImage = nil
+                renderedImageSize = .zero
+                histogram = nil
+                isCropToolActive = false
+                isZoomedTo100 = false
+                showBeforeAfter = false
+            } else if activeModule == .develop {
+                renderedImage = nil
+                histogram = nil
+                scheduleRender(immediatePreview: true)
+            }
+        } else if activePhotoID == nil, let first = filteredPhotos.first ?? photos.first {
+            activePhotoID = first.id
+            if selectedPhotoIDs.isEmpty {
+                selectedPhotoIDs = [first.id]
+            }
+        }
     }
 
     // MARK: - Sidecar Autosave

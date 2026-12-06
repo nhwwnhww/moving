@@ -127,6 +127,21 @@ struct RawLabApp: App {
                         appState.setRating(stars)
                     }
                 }
+                Divider()
+                Button("Delete Selected…") {
+                    guard !(NSApp.currentEvent?.type == .keyDown &&
+                            (NSApp.keyWindow?.firstResponder is NSText ||
+                             appState.isExportSheetPresented ||
+                             appState.isDeleteConfirmationPresented)) else { return }
+                    appState.requestDeleteSelectedPhotos()
+                }
+                .keyboardShortcut(.delete, modifiers: [.command])
+                .disabled(appState.targetPhotosForBatchAction.isEmpty)
+
+                Button("Delete Rejected Photos…") {
+                    appState.requestDeleteRejectedPhotos()
+                }
+                .disabled(!appState.hasRejectedPhotos)
             }
         }
     }

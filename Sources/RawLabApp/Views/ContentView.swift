@@ -43,6 +43,23 @@ struct ContentView: View {
         .sheet(isPresented: $appState.isExportSheetPresented) {
             ExportSheetView(appState: appState)
         }
+        .alert(
+            appState.pendingDeleteTitle,
+            isPresented: $appState.isDeleteConfirmationPresented
+        ) {
+            Button("Move to Trash", role: .destructive) {
+                appState.movePhotosToTrash(appState.pendingDeletePhotos)
+            }
+            Button("Remove from Library") {
+                appState.removePhotosFromLibrary(appState.pendingDeletePhotos)
+            }
+            Button("Cancel", role: .cancel) {
+                appState.cancelPendingDelete()
+            }
+        } message: {
+            let count = appState.pendingDeletePhotos.count
+            Text("Remove \(count == 1 ? "this photo" : "these \(count) photos") from the RawLab library only, or move the original file\(count == 1 ? "" : "s") on disk to the Trash?")
+        }
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {

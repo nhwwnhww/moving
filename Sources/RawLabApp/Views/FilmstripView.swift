@@ -21,6 +21,15 @@ struct FilmstripView: View {
                             },
                             onDoubleClick: {
                                 appState.openInDevelop(photo)
+                            },
+                            contextTargets: {
+                                appState.contextTargets(for: photo)
+                            },
+                            onRemoveFromLibrary: { targets in
+                                appState.removePhotosFromLibrary(targets)
+                            },
+                            onRequestMoveToTrash: { targets in
+                                appState.requestDeletePhotos(targets)
                             }
                         )
                         .id(photo.id)
@@ -54,6 +63,9 @@ private struct FilmstripItemView: View {
     let isActive: Bool
     let onSelect: (Bool, Bool) -> Void
     let onDoubleClick: () -> Void
+    let contextTargets: () -> [PhotoItem]
+    let onRemoveFromLibrary: ([PhotoItem]) -> Void
+    let onRequestMoveToTrash: ([PhotoItem]) -> Void
 
     var body: some View {
         VStack(spacing: 2) {
@@ -115,6 +127,20 @@ private struct FilmstripItemView: View {
         .onTapGesture {
             let flags = NSEvent.modifierFlags
             onSelect(flags.contains(.command), flags.contains(.shift))
+        }
+        .contextMenu {
+            let targets = contextTargets()
+            let count = targets.count
+            Button("Remove from Library\(count > 1 ? " (\(count))" : "")") {
+                onRemoveFromLibrary(targets)
+            }
+            Button("Move to Trash…\(count > 1 ? " (\(count))" : "")", role: .destructive) {
+                onRequestMoveToTrash(targets)
+            }
+            Divider()
+            Button("Reveal in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting(targets.map(\.url))
+            }
         }
     }
 }

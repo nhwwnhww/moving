@@ -83,6 +83,41 @@ struct LibraryView: View {
                 Text("\(appState.filteredPhotos.count) of \(appState.photos.count) shown · \(appState.selectedPhotoIDs.count) selected")
                     .font(.system(size: 11))
                     .foregroundColor(Color(white: 0.58))
+
+                Divider()
+                    .frame(height: 16)
+                    .background(Color(white: 0.22))
+
+                Button {
+                    appState.requestDeleteSelectedPhotos()
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(appState.selectedPhotoIDs.isEmpty ? Color(white: 0.4) : Color(white: 0.85))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(white: 0.20))
+                        .cornerRadius(4)
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.selectedPhotoIDs.isEmpty)
+                .help("Delete Selected Photos (Delete / Cmd+Delete)")
+
+                if appState.hasRejectedPhotos {
+                    Button {
+                        appState.requestDeleteRejectedPhotos()
+                    } label: {
+                        Label("Delete Rejected (\(appState.rejectedPhotos.count))", systemImage: "trash.slash")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color(white: 0.20))
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete All Rejected Photos")
+                }
             }
 
             // Thumbnail size slider
@@ -180,6 +215,15 @@ struct LibraryView: View {
                             case .reject: .none
                             }
                             appState.setFlag(next, for: photo)
+                        },
+                        contextTargets: {
+                            appState.contextTargets(for: photo)
+                        },
+                        onRemoveFromLibrary: { targets in
+                            appState.removePhotosFromLibrary(targets)
+                        },
+                        onRequestMoveToTrash: { targets in
+                            appState.requestDeletePhotos(targets)
                         }
                     )
                 }
@@ -198,6 +242,9 @@ struct LibraryThumbnailCell: View {
     let onDoubleClick: () -> Void
     let onSetRating: (Int) -> Void
     let onCycleFlag: () -> Void
+    let contextTargets: () -> [PhotoItem]
+    let onRemoveFromLibrary: ([PhotoItem]) -> Void
+    let onRequestMoveToTrash: ([PhotoItem]) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -304,6 +351,20 @@ struct LibraryThumbnailCell: View {
         .onTapGesture {
             let flags = NSEvent.modifierFlags
             onSelect(flags.contains(.command), flags.contains(.shift))
+        }
+        .contextMenu {
+            let targets = contextTargets()
+            let count = targets.count
+            Button("Remove from Library\(count > 1 ? " (\(count))" : "")") {
+                onRemoveFromLibrary(targets)
+            }
+            Button("Move to Trash…\(count > 1 ? " (\(count))" : "")", role: .destructive) {
+                onRequestMoveToTrash(targets)
+            }
+            Divider()
+            Button("Reveal in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting(targets.map(\.url))
+            }
         }
     }
 
