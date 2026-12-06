@@ -176,6 +176,65 @@ final class EditEngineTests: XCTestCase {
         XCTAssertEqual(loaded, doc)
     }
 
+    func testSidecarStoreDedicatedWorkspaceDirectoryDoesNotPollutePhotoFolder() throws {
+        let root = try makeTempDir()
+        let tempWorkspace = root.appendingPathComponent("RawLabData", isDirectory: true)
+        let tempPhotos = root.appendingPathComponent("Photos", isDirectory: true)
+        let otherPhotos = root.appendingPathComponent("OtherPhotos", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempPhotos, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherPhotos, withIntermediateDirectories: true)
+
+        let previousStorage = SidecarStore.storageDirectory
+        SidecarStore.storageDirectory = tempWorkspace
+        defer { SidecarStore.storageDirectory = previousStorage }
+
+        try SidecarStore.prepareStorageDirectory(tempWorkspace)
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: SidecarStore.sidecarsDirectory(in: tempWorkspace).path, isDirectory: &isDir) && isDir.boolValue)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: SidecarStore.cacheDirectory(in: tempWorkspace).path, isDirectory: &isDir) && isDir.boolValue)
+
+        let imageURL = tempPhotos.appendingPathComponent("IMG_0814.CR3")
+        try Data().write(to: imageURL)
+
+        let sameNameOtherURL = otherPhotos.appendingPathComponent("IMG_0814.CR3")
+        try Data().write(to: sameNameOtherURL)
+
+        var doc1 = SidecarDocument()
+        doc1.rating = 5
+        doc1.flag = .pick
+        doc1.settings.exposure = 0.65
+        doc1.settings.contrast = 22
+        doc1.settings.hsl[.blue] = HSLAdjustment(hue: -5, saturation: 18, luminance: -8)
+
+        var doc2 = SidecarDocument()
+        doc2.rating = 2
+        doc2.flag = .reject
+        doc2.settings.exposure = -1.25
+
+        try SidecarStore.save(doc1, for: imageURL)
+        try SidecarStore.save(doc2, for: sameNameOtherURL)
+
+        let sidecarURL1 = SidecarStore.sidecarURL(for: imageURL)
+        let sidecarURL2 = SidecarStore.sidecarURL(for: sameNameOtherURL)
+        let expectedSidecarsDir = SidecarStore.sidecarsDirectory(in: tempWorkspace).standardizedFileURL
+
+        XCTAssertEqual(sidecarURL1.deletingLastPathComponent().standardizedFileURL, expectedSidecarsDir)
+        XCTAssertEqual(sidecarURL2.deletingLastPathComponent().standardizedFileURL, expectedSidecarsDir)
+        XCTAssertNotEqual(sidecarURL1, sidecarURL2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecarURL1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecarURL2.path))
+        XCTAssertTrue(sidecarURL1.lastPathComponent.hasSuffix("_IMG_0814.CR3.rawlab.json"))
+
+        // Verify imported photo folders contain zero .rawlab.json files
+        let photoFolderContents = try FileManager.default.contentsOfDirectory(atPath: tempPhotos.path)
+        XCTAssertFalse(photoFolderContents.contains { $0.hasSuffix(".rawlab.json") })
+        let otherFolderContents = try FileManager.default.contentsOfDirectory(atPath: otherPhotos.path)
+        XCTAssertFalse(otherFolderContents.contains { $0.hasSuffix(".rawlab.json") })
+
+        XCTAssertEqual(SidecarStore.load(for: imageURL), doc1)
+        XCTAssertEqual(SidecarStore.load(for: sameNameOtherURL), doc2)
+    }
+
     // MARK: - Identity Render
 
     func testIdentityRenderMatchesPlainDecode() throws {
