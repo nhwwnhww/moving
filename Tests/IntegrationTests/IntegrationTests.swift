@@ -273,6 +273,48 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(loaded, doc)
     }
 
+    func testSidecarStoreDedicatedWorkspaceDirectoryLeavesPhotoFolderClean() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let previousStorage = SidecarStore.storageDirectory
+        defer { SidecarStore.storageDirectory = previousStorage }
+
+        let photosDir = tempDir.appendingPathComponent("ImportedPhotos", isDirectory: true)
+        let workspaceDir = tempDir.appendingPathComponent("RawLab Data", isDirectory: true)
+        try FileManager.default.createDirectory(at: photosDir, withIntermediateDirectories: true)
+
+        try SidecarStore.prepareStorageDirectory(workspaceDir)
+        SidecarStore.storageDirectory = workspaceDir
+
+        let sRGB = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let cg = try makeGradientCGImage(width: 64, height: 64, bitsPerComponent: 8, colorSpace: sRGB)
+        let imageURL = photosDir.appendingPathComponent("IMG_9999.CR3")
+        try writeImage(cg, to: imageURL, utType: .jpeg)
+
+        var settings = EditSettings.default
+        settings.exposure = 0.65
+        settings.contrast = 14
+        settings.vibrance = 18
+        let doc = SidecarDocument(settings: settings, rating: 5, flag: .pick)
+
+        try SidecarStore.save(doc, for: imageURL)
+
+        let resolvedURL = SidecarStore.sidecarURL(for: imageURL)
+        let expectedSidecarsDir = SidecarStore.sidecarsDirectory(in: workspaceDir).standardizedFileURL.path
+        XCTAssertTrue(resolvedURL.standardizedFileURL.path.hasPrefix(expectedSidecarsDir + "/"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: resolvedURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: SidecarStore.cacheDirectory(in: workspaceDir).path))
+
+        // Photo folder must remain completely free of .rawlab.json files
+        let photoFolderItems = try FileManager.default.contentsOfDirectory(at: photosDir, includingPropertiesForKeys: nil)
+        XCTAssertFalse(photoFolderItems.contains { $0.lastPathComponent.hasSuffix(".rawlab.json") })
+        XCTAssertEqual(photoFolderItems.map(\.lastPathComponent), ["IMG_9999.CR3"])
+
+        let loaded = try XCTUnwrap(SidecarStore.load(for: imageURL))
+        XCTAssertEqual(loaded, doc)
+    }
+
     // MARK: - Histogram & PresetLibrary Integration
 
     func testHistogramAndPresetsIntegration() throws {
