@@ -123,34 +123,21 @@ struct DevelopView: View {
                                 .cornerRadius(10)
                             }
                             .frame(width: canvasSize.width, height: canvasSize.height)
-                        } else if let cgImage = appState.displayedCanvasImage {
-                            let imgW = CGFloat(cgImage.width)
-                            let imgH = CGFloat(cgImage.height)
+                        } else if appState.hasRenderedCanvas {
+                            let imgSize = appState.renderedImageSize
                             let fitted = fittedRect(
-                                imageSize: CGSize(width: imgW, height: imgH),
+                                imageSize: imgSize,
                                 in: canvasSize,
                                 padding: appState.isFullscreenPreview ? 8 : 20
                             )
 
-                            let activeTile: AppState.ViewportTile? = {
-                                guard !appState.isCropToolActive,
-                                      appState.activeRubylithMask == nil,
-                                      !(appState.showShadowClipping || appState.showHighlightClipping),
-                                      appState.needsFullQuality,
-                                      let tile = appState.viewportTile,
-                                      tile.photoID == photo.id else {
-                                    return nil
-                                }
-                                return tile
-                            }()
-
-                            DevelopCanvasImageView(
-                                cgImage: cgImage,
-                                viewportTile: activeTile,
+                            DevelopMetalCanvasContainer(
+                                frameBus: appState.canvasFrameBus,
+                                zoomState: appState.zoomState,
                                 fitted: fitted,
                                 canvasSize: canvasSize,
                                 isCropToolActive: appState.isCropToolActive,
-                                zoomState: appState.zoomState,
+                                isFullscreenPreview: appState.isFullscreenPreview,
                                 clampedPan: clampedPan,
                                 onToggleFitOr100: { appState.toggleFitOr100() },
                                 onResetZoom: { appState.resetZoom() },
@@ -167,7 +154,7 @@ struct DevelopView: View {
                                             appState.updateActiveSettings(updated)
                                         }
                                     ),
-                                    imagePixelSize: CGSize(width: imgW, height: imgH),
+                                    imagePixelSize: imgSize,
                                     displayedRect: fitted,
                                     onEditingChanged: { editing in
                                         appState.onEditingChanged(editing)
@@ -302,8 +289,11 @@ struct DevelopView: View {
         ended: Bool,
         canvasSize: CGSize
     ) {
+        let imgSize = appState.renderedImageSize
         guard magnification.isFinite,
-              let cg = appState.renderedImage,
+              appState.hasRenderedCanvas,
+              imgSize.width > 0,
+              imgSize.height > 0,
               canvasSize.width > 0,
               canvasSize.height > 0 else { return }
 
@@ -321,7 +311,7 @@ struct DevelopView: View {
         }
 
         let fitted = fittedRect(
-            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+            imageSize: imgSize,
             in: canvasSize,
             padding: appState.isFullscreenPreview ? 8 : 20
         )
@@ -338,13 +328,16 @@ struct DevelopView: View {
 
     private func handleTrackpadScroll(delta: CGSize, canvasSize: CGSize) {
         let zoom = appState.zoomState
+        let imgSize = appState.renderedImageSize
         guard zoom.zoomScale > 1.01,
-              let cg = appState.renderedImage,
+              appState.hasRenderedCanvas,
+              imgSize.width > 0,
+              imgSize.height > 0,
               canvasSize.width > 0,
               canvasSize.height > 0 else { return }
 
         let fitted = fittedRect(
-            imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+            imageSize: imgSize,
             in: canvasSize,
             padding: appState.isFullscreenPreview ? 8 : 20
         )
@@ -369,11 +362,16 @@ struct DevelopView: View {
         }
 
         let targetScale = appState.computed100PercentZoomScale()
-        if let cg = appState.renderedImage, canvasSize.width > 0, canvasSize.height > 0 {
+        let imgSize = appState.renderedImageSize
+        if appState.hasRenderedCanvas,
+           imgSize.width > 0,
+           imgSize.height > 0,
+           canvasSize.width > 0,
+           canvasSize.height > 0 {
             let fitted = fittedRect(
-                imageSize: CGSize(width: CGFloat(cg.width), height: CGFloat(cg.height)),
+                imageSize: imgSize,
                 in: canvasSize,
-                padding: 20
+                padding: appState.isFullscreenPreview ? 8 : 20
             )
             let dX = localPt.x - canvasSize.width / 2
             let dY = localPt.y - canvasSize.height / 2
@@ -391,7 +389,7 @@ struct DevelopView: View {
 
 // MARK: - Canvas Toolbar & Shared Layout Math
 
-private func developFittedRect(imageSize: CGSize, in container: CGSize, padding: CGFloat) -> CGRect {
+func developFittedRect(imageSize: CGSize, in container: CGSize, padding: CGFloat) -> CGRect {
     let availW = max(1, container.width - padding * 2)
     let availH = max(1, container.height - padding * 2)
     guard imageSize.width > 0, imageSize.height > 0 else {
@@ -405,7 +403,7 @@ private func developFittedRect(imageSize: CGSize, in container: CGSize, padding:
     return CGRect(x: x, y: y, width: w, height: h)
 }
 
-private func developClampedPan(_ raw: CGSize, displaySize: CGSize, canvasSize: CGSize) -> CGSize {
+func developClampedPan(_ raw: CGSize, displaySize: CGSize, canvasSize: CGSize) -> CGSize {
     guard raw.width.isFinite, raw.height.isFinite,
           displaySize.width.isFinite, displaySize.height.isFinite else {
         return .zero
@@ -588,78 +586,68 @@ private struct DevelopCanvasToolbarView: View {
     }
 }
 
-// MARK: - Isolated GPU-Composited Zoom Canvas & Readouts
+// MARK: - Zero-Copy Metal GPU Zoom Canvas & Readouts
 
-private struct DevelopCanvasImageView: View {
-    let cgImage: CGImage
-    let viewportTile: AppState.ViewportTile?
+private struct DevelopMetalCanvasContainer: View {
+    let frameBus: CanvasFrameBus
+    let zoomState: ZoomController
     let fitted: CGRect
     let canvasSize: CGSize
     let isCropToolActive: Bool
-    @ObservedObject var zoomState: ZoomController
+    let isFullscreenPreview: Bool
     let clampedPan: (CGSize, CGSize, CGSize) -> CGSize
     let onToggleFitOr100: () -> Void
     let onResetZoom: () -> Void
     let onPanEnded: () -> Void
 
     var body: some View {
-        let effectiveScale: CGFloat = isCropToolActive ? 1.0 : max(1.0, zoomState.zoomScale)
-        let displaySize = CGSize(width: fitted.width * effectiveScale, height: fitted.height * effectiveScale)
-        let activePan = effectiveScale > 1.005
-            ? clampedPan(zoomState.panOffset, displaySize, canvasSize)
-            : .zero
-
         ZStack {
-            ZStack(alignment: .topLeading) {
-                Image(decorative: cgImage, scale: 1.0, orientation: .up)
-                    .resizable()
-                    .frame(width: fitted.width, height: fitted.height)
+            MetalDevelopCanvasView(
+                frameBus: frameBus,
+                zoomState: zoomState,
+                canvasPointSize: canvasSize,
+                isCropToolActive: isCropToolActive,
+                isFullscreenPreview: isFullscreenPreview
+            )
+            .frame(width: canvasSize.width, height: canvasSize.height)
 
-                if let tile = viewportTile {
-                    Image(decorative: tile.image, scale: 1.0, orientation: .up)
-                        .resizable()
-                        .frame(
-                            width: tile.normalizedRect.width * fitted.width,
-                            height: tile.normalizedRect.height * fitted.height
-                        )
-                        .offset(
-                            x: tile.normalizedRect.minX * fitted.width,
-                            y: tile.normalizedRect.minY * fitted.height
-                        )
-                        .allowsHitTesting(false)
+            // Transparent SwiftUI hit target over NonInteractiveCanvasMTKView so DragGesture & TapGesture never fight AppKit.
+            Color.clear
+                .frame(width: canvasSize.width, height: canvasSize.height)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 3)
+                        .onChanged { value in
+                            let effectiveScale: CGFloat = isCropToolActive ? 1.0 : max(1.0, zoomState.zoomScale)
+                            guard effectiveScale > 1.01 else { return }
+                            let displaySize = CGSize(
+                                width: fitted.width * effectiveScale,
+                                height: fitted.height * effectiveScale
+                            )
+                            let next = CGSize(
+                                width: zoomState.dragStartPan.width + value.translation.width,
+                                height: zoomState.dragStartPan.height + value.translation.height
+                            )
+                            zoomState.panOffset = clampedPan(next, displaySize, canvasSize)
+                        }
+                        .onEnded { _ in
+                            let effectiveScale: CGFloat = isCropToolActive ? 1.0 : max(1.0, zoomState.zoomScale)
+                            guard effectiveScale > 1.01 else { return }
+                            zoomState.dragStartPan = zoomState.panOffset
+                            onPanEnded()
+                        }
+                )
+                .onTapGesture {
+                    guard !isCropToolActive else { return }
+                    if zoomState.zoomScale > 1.01 {
+                        onResetZoom()
+                    } else {
+                        onToggleFitOr100()
+                    }
                 }
-            }
-            .frame(width: fitted.width, height: fitted.height)
-            .scaleEffect(effectiveScale)
-            .offset(activePan)
         }
         .frame(width: canvasSize.width, height: canvasSize.height)
         .clipped()
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 3)
-                .onChanged { value in
-                    guard effectiveScale > 1.01 else { return }
-                    let next = CGSize(
-                        width: zoomState.dragStartPan.width + value.translation.width,
-                        height: zoomState.dragStartPan.height + value.translation.height
-                    )
-                    zoomState.panOffset = clampedPan(next, displaySize, canvasSize)
-                }
-                .onEnded { _ in
-                    guard effectiveScale > 1.01 else { return }
-                    zoomState.dragStartPan = zoomState.panOffset
-                    onPanEnded()
-                }
-        )
-        .onTapGesture {
-            guard !isCropToolActive else { return }
-            if effectiveScale > 1.01 {
-                onResetZoom()
-            } else {
-                onToggleFitOr100()
-            }
-        }
     }
 }
 
@@ -1064,9 +1052,12 @@ private struct NavigatorPreviewBox: View {
             ZStack {
                 Color(white: 0.1)
 
-                if let preview = appState.renderedImage ?? photo.thumbnail {
-                    let imgSize = CGSize(width: CGFloat(preview.width), height: CGFloat(preview.height))
-                    let thumbRect = developFittedRect(imageSize: imgSize, in: geo.size, padding: 2)
+                if let preview = appState.navigatorPreviewImage ?? photo.thumbnail {
+                    let previewSize = CGSize(width: CGFloat(preview.width), height: CGFloat(preview.height))
+                    let canvasImgSize = (appState.renderedImageSize.width > 0 && appState.renderedImageSize.height > 0)
+                        ? appState.renderedImageSize
+                        : previewSize
+                    let thumbRect = developFittedRect(imageSize: previewSize, in: geo.size, padding: 2)
 
                     Image(decorative: preview, scale: 1.0, orientation: .up)
                         .resizable()
@@ -1075,7 +1066,7 @@ private struct NavigatorPreviewBox: View {
 
                     let canvasSize = appState.canvasPointSize
                     let canvasFitted = developFittedRect(
-                        imageSize: imgSize,
+                        imageSize: canvasImgSize,
                         in: canvasSize,
                         padding: appState.isFullscreenPreview ? 8 : 20
                     ).size
@@ -1113,10 +1104,13 @@ private struct NavigatorPreviewBox: View {
                     .onChanged { value in
                         guard !appState.isCropToolActive,
                               zoomState.zoomScale > 1.01,
-                              let preview = appState.renderedImage ?? photo.thumbnail else { return }
+                              let preview = appState.navigatorPreviewImage ?? photo.thumbnail else { return }
 
-                        let imgSize = CGSize(width: CGFloat(preview.width), height: CGFloat(preview.height))
-                        let thumbRect = developFittedRect(imageSize: imgSize, in: geo.size, padding: 2)
+                        let previewSize = CGSize(width: CGFloat(preview.width), height: CGFloat(preview.height))
+                        let canvasImgSize = (appState.renderedImageSize.width > 0 && appState.renderedImageSize.height > 0)
+                            ? appState.renderedImageSize
+                            : previewSize
+                        let thumbRect = developFittedRect(imageSize: previewSize, in: geo.size, padding: 2)
                         guard thumbRect.width > 1, thumbRect.height > 1 else { return }
 
                         let u = (value.location.x - thumbRect.minX) / thumbRect.width
@@ -1124,7 +1118,7 @@ private struct NavigatorPreviewBox: View {
 
                         let canvasSize = appState.canvasPointSize
                         let canvasFitted = developFittedRect(
-                            imageSize: imgSize,
+                            imageSize: canvasImgSize,
                             in: canvasSize,
                             padding: appState.isFullscreenPreview ? 8 : 20
                         ).size

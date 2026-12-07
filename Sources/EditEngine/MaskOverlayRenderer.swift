@@ -79,17 +79,19 @@ public enum MaskOverlayRenderer {
         ]).cropped(to: targetExtent)
     }
 
-    /// Composites a semi-transparent Rubylith red mask overlay over `cgImage` using the layer's
-    /// invert/feather/opacity and the active crop/rotation geometry.
+    /// Composites a semi-transparent Rubylith red mask overlay over `image` purely on GPU
+    /// using the layer's invert/feather/opacity and the active crop/rotation geometry.
     public static func applyRubylith(
-        to cgImage: CGImage,
+        to image: CIImage,
         mask: MaskLayer,
         crop: CropSettings,
-        baseDirectory: URL? = SidecarStore.storageDirectory,
-        context: RenderContext = .shared
-    ) -> CGImage? {
-        guard let rawMask = MaskStore.loadMaskCIImage(forKey: mask.maskCacheKey, in: baseDirectory) else {
-            return cgImage
+        baseDirectory: URL? = SidecarStore.storageDirectory
+    ) -> CIImage {
+        let targetExtent = image.extent
+        guard !targetExtent.isEmpty,
+              !targetExtent.isInfinite,
+              let rawMask = MaskStore.loadMaskCIImage(forKey: mask.maskCacheKey, in: baseDirectory) else {
+            return image
         }
 
         let rawScale = min(1.0, max(0.2, Double(max(rawMask.extent.width, rawMask.extent.height)) / 2000.0))
@@ -105,10 +107,8 @@ public enum MaskOverlayRenderer {
         prepared = EditPipeline.applyPreCropGeometry(prepared, crop: crop)
         prepared = EditPipeline.applyCropRect(prepared, crop: crop)
 
-        let baseCI = CIImage(cgImage: cgImage)
-        let targetExtent = baseCI.extent
-        guard !targetExtent.isEmpty, !prepared.extent.isEmpty else {
-            return cgImage
+        guard !prepared.extent.isEmpty else {
+            return image
         }
 
         if prepared.extent.origin != .zero {
@@ -118,13 +118,17 @@ public enum MaskOverlayRenderer {
         }
         let sx = targetExtent.width / max(1.0, prepared.extent.width)
         let sy = targetExtent.height / max(1.0, prepared.extent.height)
-        var alignedMask = prepared
-            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
-            .cropped(to: targetExtent)
+        var alignedMask = prepared.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        if targetExtent.origin != .zero {
+            alignedMask = alignedMask.transformed(
+                by: CGAffineTransform(translationX: targetExtent.origin.x, y: targetExtent.origin.y)
+            )
+        }
+        alignedMask = alignedMask.cropped(to: targetExtent)
 
         let maxAlpha: CGFloat = 0.52
         guard let tintFilter = CIFilter(name: "CIColorMatrix") else {
-            return cgImage
+            return image
         }
         tintFilter.setValue(alignedMask, forKey: kCIInputImageKey)
         // Premultiplied Rubylith red driven directly by linear mask R channel
@@ -135,12 +139,31 @@ public enum MaskOverlayRenderer {
         tintFilter.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBiasVector")
 
         guard let redOverlay = tintFilter.outputImage?.cropped(to: targetExtent) else {
+            return image
+        }
+        return redOverlay.composited(over: image).cropped(to: targetExtent)
+    }
+
+    /// Composites a semi-transparent Rubylith red mask overlay over `cgImage` using the layer's
+    /// invert/feather/opacity and the active crop/rotation geometry.
+    public static func applyRubylith(
+        to cgImage: CGImage,
+        mask: MaskLayer,
+        crop: CropSettings,
+        baseDirectory: URL? = SidecarStore.storageDirectory,
+        context: RenderContext = .shared
+    ) -> CGImage? {
+        guard MaskStore.loadMaskCIImage(forKey: mask.maskCacheKey, in: baseDirectory) != nil else {
             return cgImage
         }
-        alignedMask = redOverlay
-
-        let composited = alignedMask.composited(over: baseCI).cropped(to: targetExtent)
+        let baseCI = CIImage(cgImage: cgImage)
+        let composited = applyRubylith(
+            to: baseCI,
+            mask: mask,
+            crop: crop,
+            baseDirectory: baseDirectory
+        )
         let colorSpace = cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-        return context.makeCGImage(composited, from: targetExtent, colorSpace: colorSpace)
+        return context.makeCGImage(composited, from: composited.extent, colorSpace: colorSpace)
     }
 }

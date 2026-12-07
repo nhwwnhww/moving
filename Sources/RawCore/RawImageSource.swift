@@ -35,6 +35,14 @@ public final class RawImageSource: @unchecked Sendable {
         backend == .appleCIRAW
     }
 
+    public var baselineExposureEV: Double {
+        libRawBaselineEV
+    }
+
+    public var usesCanonFilmicBaseCurve: Bool {
+        backend == .libRaw
+    }
+
     public init(url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw RawDecodeError.fileNotFound
@@ -292,6 +300,81 @@ public final class RawImageSource: @unchecked Sendable {
         let reason = "\(step) (cameraModel=\(modelLabel), inSupportedCameraModels=\(inSupported), urlOrientation=\(urlLabel), cr3Orientation=\(cr3Label), resolvedOrientation=\(resolvedOrientation))"
         NSLog("RawLab: native RAW decode failed: %@", reason)
         return reason
+    }
+
+    /// Decodes a slider-independent neutral linear base image at `scaleFactor`, suitable for
+    /// one-time baking into a persistent GPU `MTLTexture` so WB/Exposure/NR/Sharpening run purely on GPU.
+    public func makeBaseLinearImage(
+        scaleFactor: Double,
+        applyBuiltInLensCorrection: Bool = false
+    ) throws -> CIImage {
+        let clampedScale = max(0.01, min(1.0, scaleFactor))
+
+        switch backend {
+        case .appleCIRAW:
+            guard let filter = CIRAWFilter(imageURL: url) else {
+                throw RawDecodeError.decodeFailed("CIRAWFilter failed to initialize")
+            }
+            filter.exposure = 0.0
+            filter.luminanceNoiseReductionAmount = 0.0
+            filter.colorNoiseReductionAmount = 0.0
+            filter.sharpnessAmount = 0.0
+            filter.isLensCorrectionEnabled = applyBuiltInLensCorrection
+            filter.scaleFactor = Float(clampedScale)
+            filter.isDraftModeEnabled = false
+
+            guard let output = filter.outputImage else {
+                throw RawDecodeError.decodeFailed("CIRAWFilter returned nil outputImage")
+            }
+            return Self.normalizedOrigin(output)
+
+        case .libRaw:
+            let image = try cachedOrDecodeLibRawScaled(scaleFactor: clampedScale)
+            return Self.normalizedOrigin(image)
+
+        case .embeddedPreview:
+            var image = try decodeEmbeddedPreviewCIImage()
+            image = Self.normalizedOrigin(image)
+            if clampedScale < 1.0 {
+                image = Self.scaled(image, by: clampedScale)
+            }
+            return image
+
+        case .bitmap:
+            guard var image = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else {
+                throw RawDecodeError.decodeFailed("Failed to create CIImage from bitmap file")
+            }
+            image = Self.normalizedOrigin(image)
+            if clampedScale < 1.0 {
+                image = Self.scaled(image, by: clampedScale)
+            }
+            return image
+        }
+    }
+
+    private func decodeEmbeddedPreviewCIImage() throws -> CIImage {
+        if let jpegData = embeddedJPEGData {
+            guard let decoded = CIImage(data: jpegData, options: [.applyOrientationProperty: true]) else {
+                throw RawDecodeError.decodeFailed("Failed to create CIImage from embedded preview")
+            }
+            let jpegOwnOrientation = MetadataExtractor.extractOrientation(fromData: jpegData) ?? 1
+            if jpegOwnOrientation == 1 && orientation != .up {
+                return decoded.oriented(orientation)
+            }
+            return decoded
+        } else if let cgSource = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let result = Self.createThumbnailInfo(from: cgSource, maxPixelSize: nil) {
+            let sourceOwnOrientation = MetadataExtractor.extractOrientation(fromSource: cgSource) ?? 1
+            let decoded = CIImage(cgImage: result.image)
+            if sourceOwnOrientation == 1 && orientation != .up {
+                return decoded.oriented(orientation)
+            } else if !result.transformApplied && sourceOwnOrientation != 1,
+                      let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(sourceOwnOrientation)) {
+                return decoded.oriented(cgOrient)
+            }
+            return decoded
+        }
+        throw RawDecodeError.decodeFailed("No embedded preview available")
     }
 
     /// Upright, scene-referred (linear working space) image. Thread-safe.
@@ -651,7 +734,7 @@ public final class RawImageSource: @unchecked Sendable {
         return filter.outputImage ?? image
     }
 
-    private static func applyCanonStandardFilmicCurve(_ image: CIImage) -> CIImage {
+    public static func applyCanonStandardFilmicCurve(_ image: CIImage) -> CIImage {
         // Apply Canon Standard S-curve in perceptual sRGB space, then return to linear working space.
         guard let toSRGB = CIFilter(name: "CILinearToSRGBToneCurve") else { return image }
         toSRGB.setValue(image, forKey: kCIInputImageKey)

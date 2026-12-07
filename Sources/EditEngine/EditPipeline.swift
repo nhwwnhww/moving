@@ -1,15 +1,58 @@
 import CoreGraphics
 import CoreImage
 import Foundation
+import Metal
 import RawCore
 
+public struct CanvasOverlayOptions: Sendable, Equatable {
+    public var showHighlightClipping: Bool
+    public var showShadowClipping: Bool
+    public var rubylithMask: MaskLayer?
+    public var maskBaseDirectory: URL?
+
+    public init(
+        showHighlightClipping: Bool = false,
+        showShadowClipping: Bool = false,
+        rubylithMask: MaskLayer? = nil,
+        maskBaseDirectory: URL? = nil
+    ) {
+        self.showHighlightClipping = showHighlightClipping
+        self.showShadowClipping = showShadowClipping
+        self.rubylithMask = rubylithMask
+        self.maskBaseDirectory = maskBaseDirectory
+    }
+}
+
 public final class EditPipeline: @unchecked Sendable {
+    private struct BaseTextureKey: Equatable {
+        let scaleFactorBits: UInt64
+        let builtInLensCorrection: Bool
+
+        init(scaleFactor: Double, builtInLensCorrection: Bool) {
+            self.scaleFactorBits = scaleFactor.bitPattern
+            self.builtInLensCorrection = builtInLensCorrection
+        }
+    }
+
+    private struct BakedBaseTexture {
+        let key: BaseTextureKey
+        let texture: MTLTexture?
+        let image: CIImage
+    }
+
     public let source: RawImageSource
 
     private let lock = NSLock()
-    private var cachedPreviewDecode: (options: RawDecodeOptions, image: CIImage)?
-    private var cachedFullDecode: (options: RawDecodeOptions, image: CIImage)?
+    private var cachedPreviewBase: BakedBaseTexture?
+    private var cachedFullBase: BakedBaseTexture?
     private var cachedHSL: (hsl: HSLAdjustments, cubeData: Data)?
+    private var _baseTextureBakeCount: Int = 0
+
+    internal var baseTextureBakeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _baseTextureBakeCount
+    }
 
     private static let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
         ?? CGColorSpaceCreateDeviceRGB()
@@ -18,21 +61,36 @@ public final class EditPipeline: @unchecked Sendable {
         self.source = source
     }
 
-    /// Releases cached 1:1 full-resolution intermediates while keeping smaller preview caches intact.
+    /// Releases cached 1:1 full-resolution GPU textures while keeping smaller preview caches intact.
     public func evictFullResolutionCache() {
         lock.lock()
-        cachedFullDecode = nil
+        cachedFullBase = nil
         lock.unlock()
         source.evictFullResolutionCache()
     }
 
-    /// Releases all decoded linear RAW caches on both the pipeline and underlying source.
+    /// Releases all decoded linear RAW caches and GPU base textures on both the pipeline and underlying source.
     public func evictAllDecodedCaches() {
         lock.lock()
-        cachedPreviewDecode = nil
-        cachedFullDecode = nil
+        cachedPreviewBase = nil
+        cachedFullBase = nil
         lock.unlock()
         source.evictAllDecodedCaches()
+    }
+
+    /// Prewarms the persistent GPU base texture for lookahead prefetching without `CGImage` readback.
+    public func prewarmBaseTexture(quality: RenderQuality, settings: EditSettings = .default) throws {
+        let scaleFactor = computeScaleFactor(for: quality)
+        let lensMatch = resolvedLensMatch(for: settings)
+        let useBuiltInLensCorrection = source.mode == .nativeRAW
+            && source.usesAppleCIRAW
+            && settings.lensCorrection
+            && (lensMatch?.profile.source == .builtInRAW)
+        _ = try baseLinearImage(
+            scaleFactor: scaleFactor,
+            builtInLensCorrection: useBuiltInLensCorrection,
+            quality: quality
+        )
     }
 
     /// Final, cropped, display-ready image.
@@ -41,10 +99,68 @@ public final class EditPipeline: @unchecked Sendable {
         return Self.applyCropRect(uncropped, crop: settings.crop)
     }
 
+    /// Zero-copy GPU display image with optional crop, Rubylith mask overlay, clipping warnings,
+    /// and interactive drag fast-path (skips expensive spatial NR while dragging).
+    public func renderForDisplay(
+        _ settings: EditSettings,
+        quality: RenderQuality,
+        includeCrop: Bool = true,
+        overlays: CanvasOverlayOptions = .init(),
+        interactive: Bool = false
+    ) throws -> CIImage {
+        var image = try renderUncroppedInternal(settings, quality: quality, interactive: interactive)
+        if includeCrop {
+            image = Self.applyCropRect(image, crop: settings.crop)
+        }
+        if overlays.showHighlightClipping || overlays.showShadowClipping {
+            image = ClippingOverlayRenderer.apply(
+                to: image,
+                showHighlights: overlays.showHighlightClipping,
+                showShadows: overlays.showShadowClipping
+            )
+        }
+        if let mask = overlays.rubylithMask {
+            let overlayCrop: CropSettings = includeCrop
+                ? settings.crop
+                : CropSettings(
+                    rect: CGRect(x: 0, y: 0, width: 1, height: 1),
+                    angle: settings.crop.angle,
+                    quarterTurns: settings.crop.quarterTurns,
+                    flipHorizontal: settings.crop.flipHorizontal,
+                    aspectRatio: settings.crop.aspectRatio
+                )
+            image = MaskOverlayRenderer.applyRubylith(
+                to: image,
+                mask: mask,
+                crop: overlayCrop,
+                baseDirectory: overlays.maskBaseDirectory
+            )
+        }
+        return image
+    }
+
     /// Full pipeline including geometry (quarterTurns, flip, straighten) except normalized crop rect.
     public func renderUncropped(_ settings: EditSettings, quality: RenderQuality) throws -> CIImage {
-        let decodeOptions = makeDecodeOptions(from: settings, quality: quality)
-        var image = try decodedImage(for: decodeOptions, quality: quality)
+        try renderUncroppedInternal(settings, quality: quality, interactive: false)
+    }
+
+    private func renderUncroppedInternal(
+        _ settings: EditSettings,
+        quality: RenderQuality,
+        interactive: Bool
+    ) throws -> CIImage {
+        let scaleFactor = computeScaleFactor(for: quality)
+        let lensMatch = resolvedLensMatch(for: settings)
+        let useBuiltInLensCorrection = source.mode == .nativeRAW
+            && source.usesAppleCIRAW
+            && settings.lensCorrection
+            && (lensMatch?.profile.source == .builtInRAW)
+
+        var image = try baseLinearImage(
+            scaleFactor: scaleFactor,
+            builtInLensCorrection: useBuiltInLensCorrection,
+            quality: quality
+        )
 
         // Normalize origin to (0, 0) cleanly if needed
         let rawExtent = image.extent
@@ -54,14 +170,20 @@ public final class EditPipeline: @unchecked Sendable {
             )
         }
 
-        // For non-native modes, apply WB and exposure in CoreImage
-        if source.mode != .nativeRAW {
-            image = applyNonNativeWBAndExposure(image, settings: settings)
+        // GPU WB + Exposure + (LibRaw) Canon Standard filmic base curve for ALL modes
+        image = applyWBAndExposure(image, settings: settings)
+        if source.usesCanonFilmicBaseCurve {
+            image = RawImageSource.applyCanonStandardFilmicCurve(image).cropped(to: image.extent)
+        }
+
+        // GPU Luminance NR & Sharpening (gated to nativeRAW so bitmap defaults stay identity)
+        if source.mode == .nativeRAW {
+            image = applyNativeDetailFilters(image, settings: settings, interactive: interactive)
         }
 
         // Optical Lens Correction (distortion, vignetting, chromatic aberration) before tone & local masks
         if settings.lensCorrection,
-           let lensMatch = resolvedLensMatch(for: settings),
+           let lensMatch,
            lensMatch.profile.source != .builtInRAW {
             image = LensCorrectionProcessor.apply(
                 to: image,
@@ -79,7 +201,7 @@ public final class EditPipeline: @unchecked Sendable {
         image = applyCombinedToneLUT(image, settings: settings)
 
         // Texture / Clarity / Dehaze
-        image = applyPresence(image, settings: settings, scaleFactor: decodeOptions.scaleFactor)
+        image = applyPresence(image, settings: settings, scaleFactor: scaleFactor)
 
         // Vibrance & Saturation
         image = applyColorAdjustments(image, settings: settings)
@@ -94,7 +216,7 @@ public final class EditPipeline: @unchecked Sendable {
         image = applyGrain(image, amount: settings.grainAmount)
 
         // Local AI Masks (applied in upright pre-crop coordinates)
-        image = applyMasks(image, masks: settings.masks, scaleFactor: decodeOptions.scaleFactor)
+        image = applyMasks(image, masks: settings.masks, scaleFactor: scaleFactor)
 
         // Geometry (quarterTurns, flip, straighten)
         image = Self.applyPreCropGeometry(image, crop: settings.crop)
@@ -102,35 +224,19 @@ public final class EditPipeline: @unchecked Sendable {
         return image
     }
 
-    // MARK: - Decode & Cache
+    // MARK: - Decode & Persistent GPU Texture Cache
 
-    private func makeDecodeOptions(from settings: EditSettings, quality: RenderQuality) -> RawDecodeOptions {
-        var opts = RawDecodeOptions()
-        opts.draft = false
-
+    private func computeScaleFactor(for quality: RenderQuality) -> Double {
         switch quality {
         case .full:
-            opts.scaleFactor = 1.0
+            return 1.0
         case .preview(let maxPixelSize):
             let longEdge = max(source.nativeSize.width, source.nativeSize.height)
             if longEdge > 0 && maxPixelSize > 0 {
-                opts.scaleFactor = min(1.0, max(0.01, Double(maxPixelSize) / Double(longEdge)))
-            } else {
-                opts.scaleFactor = 1.0
+                return min(1.0, max(0.01, Double(maxPixelSize) / Double(longEdge)))
             }
+            return 1.0
         }
-
-        if source.mode == .nativeRAW {
-            opts.temperature = settings.temperature
-            opts.tint = settings.tint
-            opts.exposure = settings.exposure
-            opts.luminanceNoiseReduction = settings.luminanceNoiseReduction / 100.0
-            opts.colorNoiseReduction = settings.colorNoiseReduction / 100.0
-            opts.sharpness = settings.sharpening / 150.0
-            let match = resolvedLensMatch(for: settings)
-            opts.lensCorrection = settings.lensCorrection && (match?.profile.source == .builtInRAW)
-        }
-        return opts
     }
 
     private func resolvedLensMatch(for settings: EditSettings) -> ResolvedLensProfileMatch? {
@@ -142,44 +248,73 @@ public final class EditPipeline: @unchecked Sendable {
         )
     }
 
-    private func decodedImage(for options: RawDecodeOptions, quality: RenderQuality) throws -> CIImage {
+    private func baseLinearImage(
+        scaleFactor: Double,
+        builtInLensCorrection: Bool,
+        quality: RenderQuality
+    ) throws -> CIImage {
+        let key = BaseTextureKey(
+            scaleFactor: scaleFactor,
+            builtInLensCorrection: builtInLensCorrection
+        )
+
         lock.lock()
         switch quality {
         case .preview:
-            if let cached = cachedPreviewDecode, cached.options == options {
+            if let cached = cachedPreviewBase, cached.key == key {
                 lock.unlock()
                 return cached.image
             }
         case .full:
-            if let cached = cachedFullDecode, cached.options == options {
+            if let cached = cachedFullBase, cached.key == key {
                 lock.unlock()
                 return cached.image
             }
         }
         lock.unlock()
 
-        let decoded = try source.makeImage(options: options)
-        let cachedImage = decoded.insertingIntermediate(cache: true)
+        let rawBase = try source.makeBaseLinearImage(
+            scaleFactor: scaleFactor,
+            applyBuiltInLensCorrection: builtInLensCorrection
+        )
+
+        let entry: BakedBaseTexture
+        if let baked = RenderContext.shared.bakeToMTLTexture(rawBase) {
+            entry = BakedBaseTexture(key: key, texture: baked.texture, image: baked.image)
+        } else {
+            entry = BakedBaseTexture(
+                key: key,
+                texture: nil,
+                image: rawBase.insertingIntermediate(cache: true)
+            )
+        }
 
         lock.lock()
+        defer { lock.unlock() }
         switch quality {
         case .preview:
-            cachedPreviewDecode = (options, cachedImage)
+            if let existing = cachedPreviewBase, existing.key == key {
+                return existing.image
+            }
+            cachedPreviewBase = entry
+            _baseTextureBakeCount += 1
         case .full:
-            cachedFullDecode = (options, cachedImage)
+            if let existing = cachedFullBase, existing.key == key {
+                return existing.image
+            }
+            cachedFullBase = entry
+            _baseTextureBakeCount += 1
         }
-        lock.unlock()
-
-        return cachedImage
+        return entry.image
     }
 
     // MARK: - Pipeline Stages
 
-    private func applyNonNativeWBAndExposure(_ image: CIImage, settings: EditSettings) -> CIImage {
+    private func applyWBAndExposure(_ image: CIImage, settings: EditSettings) -> CIImage {
         var current = image
 
         if settings.temperature != nil || settings.tint != nil {
-            let baseTemp = source.asShotTemperature ?? 6500.0
+            let baseTemp = source.asShotTemperature ?? (source.usesCanonFilmicBaseCurve ? 5500.0 : 6500.0)
             let baseTint = source.asShotTint ?? 0.0
             let targetTemp = settings.temperature ?? baseTemp
             let targetTint = settings.tint ?? baseTint
@@ -196,13 +331,44 @@ public final class EditPipeline: @unchecked Sendable {
             }
         }
 
-        if abs(settings.exposure) > 1e-6 {
+        let totalEV = source.baselineExposureEV + settings.exposure
+        if abs(totalEV) > 1e-6 {
             if let exp = CIFilter(name: "CIExposureAdjust") {
                 exp.setValue(current, forKey: kCIInputImageKey)
-                exp.setValue(settings.exposure, forKey: kCIInputEVKey)
+                exp.setValue(totalEV, forKey: kCIInputEVKey)
                 if let out = exp.outputImage {
                     current = out.cropped(to: current.extent)
                 }
+            }
+        }
+
+        return current
+    }
+
+    private func applyNativeDetailFilters(
+        _ image: CIImage,
+        settings: EditSettings,
+        interactive: Bool
+    ) -> CIImage {
+        var current = image
+        let extent = current.extent
+
+        let lumNR = settings.luminanceNoiseReduction / 100.0
+        if !interactive, lumNR > 0.001, let nr = CIFilter(name: "CINoiseReduction") {
+            nr.setValue(current, forKey: kCIInputImageKey)
+            nr.setValue(min(0.08, max(0.0, lumNR) * 0.04), forKey: "inputNoiseLevel")
+            nr.setValue(0.4, forKey: "inputSharpness")
+            if let out = nr.outputImage {
+                current = out.cropped(to: extent)
+            }
+        }
+
+        let sharp = settings.sharpening / 150.0
+        if sharp > 0.001, let sharpen = CIFilter(name: "CISharpenLuminance") {
+            sharpen.setValue(current, forKey: kCIInputImageKey)
+            sharpen.setValue(min(1.0, max(0.0, sharp)) * 0.6, forKey: kCIInputSharpnessKey)
+            if let out = sharpen.outputImage {
+                current = out.cropped(to: extent)
             }
         }
 
