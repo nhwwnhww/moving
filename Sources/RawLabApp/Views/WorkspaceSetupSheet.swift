@@ -1,15 +1,25 @@
 import AppKit
+import EditEngine
 import SwiftUI
 
 struct WorkspaceSetupSheet: View {
     @ObservedObject var appState: AppState
 
-    @State private var folderName: String = "RawLab Data"
-    @State private var parentFolder: URL = {
+    @State private var folderName: String
+    @State private var parentFolder: URL
+    @State private var errorMessage: String?
+
+    init(appState: AppState) {
+        self.appState = appState
+        let initialParent = Self.defaultParentFolder()
+        _parentFolder = State(initialValue: initialParent)
+        _folderName = State(initialValue: BrandIdentity.preferredDataFolder(in: initialParent).lastPathComponent)
+    }
+
+    private static func defaultParentFolder() -> URL {
         FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser
-    }()
-    @State private var errorMessage: String?
+    }
 
     private var trimmedFolderName: String {
         folderName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -19,6 +29,10 @@ struct WorkspaceSetupSheet: View {
         parentFolder.appendingPathComponent(trimmedFolderName, isDirectory: true)
     }
 
+    private var isExistingRecognizedCatalog: Bool {
+        !trimmedFolderName.isEmpty && BrandIdentity.isRecognizedDataFolder(targetFolderURL)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
@@ -26,26 +40,26 @@ struct WorkspaceSetupSheet: View {
                     .font(.system(size: 22))
                     .foregroundColor(.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Choose RawLab Data Folder")
+                    Text("Choose \(BrandIdentity.displayName) Data Folder")
                         .font(.system(size: 16, weight: .semibold))
-                    Text("Keep your imported photo folders completely clean.")
+                    Text("Keep your imported photo and video folders completely clean.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
             }
 
-            Text("RawLab maintains a lightweight `catalog.json` index and `Cache/` thumbnails inside a dedicated folder, never copying or modifying your original RAW files.")
+            Text("\(BrandIdentity.displayName) maintains a lightweight `catalog.json` index and `Cache/` thumbnails inside a dedicated folder, never copying or modifying your original RAW or video files.")
                 .font(.system(size: 12))
                 .foregroundColor(Color(white: 0.78))
                 .fixedSize(horizontal: false, vertical: true)
 
-            GroupBox("Create New Data Folder") {
+            GroupBox(isExistingRecognizedCatalog ? "Existing Data Folder Detected" : "Create New Data Folder") {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("Folder Name")
                             .font(.system(size: 12))
                             .frame(width: 90, alignment: .leading)
-                        TextField("RawLab Data", text: $folderName)
+                        TextField(BrandIdentity.defaultDataFolderName, text: $folderName)
                             .textFieldStyle(.roundedBorder)
                     }
 
@@ -76,6 +90,12 @@ struct WorkspaceSetupSheet: View {
                             .lineLimit(2)
                             .truncationMode(.middle)
                     }
+
+                    if isExistingRecognizedCatalog {
+                        Label("Existing catalog.json found — your library will reopen in place.", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.green)
+                    }
                 }
                 .padding(8)
             }
@@ -98,7 +118,7 @@ struct WorkspaceSetupSheet: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("Create Folder & Continue") {
+                Button(isExistingRecognizedCatalog ? "Open Folder & Continue" : "Create Folder & Continue") {
                     createAndContinue()
                 }
                 .buttonStyle(.borderedProminent)
@@ -122,6 +142,7 @@ struct WorkspaceSetupSheet: View {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             parentFolder = url
+            folderName = BrandIdentity.preferredDataFolder(in: url).lastPathComponent
             errorMessage = nil
         }
     }

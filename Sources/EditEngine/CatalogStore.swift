@@ -119,25 +119,66 @@ public struct CatalogPhotoRecord: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Global workspace mode (Plan A isolation): Photo and Video share one catalog but never mix in the UI.
+public enum MediaMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case photo
+    case video
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .photo: "Photo"
+        case .video: "Video"
+        }
+    }
+}
+
 public struct CatalogDocument: Codable, Equatable, Sendable {
     public var version: Int
     public var updatedAt: Date
     public var filterState: CatalogFilterState
     public var activePhotoID: UUID?
     public var photos: [CatalogPhotoRecord]
+    /// Added for Video Mode. Absent in legacy (RawLab) catalogs; decodes as empty.
+    public var videos: [CatalogVideoRecord]
+    public var activeVideoID: UUID?
+    public var mediaMode: MediaMode
+    public var timeline: VideoTimelineSequence
 
     public init(
         version: Int = 1,
         updatedAt: Date = Date(),
         filterState: CatalogFilterState = CatalogFilterState(),
         activePhotoID: UUID? = nil,
-        photos: [CatalogPhotoRecord] = []
+        photos: [CatalogPhotoRecord] = [],
+        videos: [CatalogVideoRecord] = [],
+        activeVideoID: UUID? = nil,
+        mediaMode: MediaMode = .photo,
+        timeline: VideoTimelineSequence = VideoTimelineSequence()
     ) {
         self.version = version
         self.updatedAt = updatedAt
         self.filterState = filterState
         self.activePhotoID = activePhotoID
         self.photos = photos
+        self.videos = videos
+        self.activeVideoID = activeVideoID
+        self.mediaMode = mediaMode
+        self.timeline = timeline
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(Int.self, forKey: .version)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        self.filterState = try container.decode(CatalogFilterState.self, forKey: .filterState)
+        self.activePhotoID = try container.decodeIfPresent(UUID.self, forKey: .activePhotoID)
+        self.photos = try container.decode([CatalogPhotoRecord].self, forKey: .photos)
+        self.videos = try container.decodeIfPresent([CatalogVideoRecord].self, forKey: .videos) ?? []
+        self.activeVideoID = try container.decodeIfPresent(UUID.self, forKey: .activeVideoID)
+        self.mediaMode = try container.decodeIfPresent(MediaMode.self, forKey: .mediaMode) ?? .photo
+        self.timeline = try container.decodeIfPresent(VideoTimelineSequence.self, forKey: .timeline) ?? VideoTimelineSequence()
     }
 }
 

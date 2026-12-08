@@ -25,9 +25,9 @@ if grep -rnE 'removeItem\s*\(' Sources/RawLabApp >/dev/null 2>&1; then
 fi
 
 # 4. Core & Engine layers must remain UI-framework free (no SwiftUI / AppKit)
-if grep -rnE '^\s*import\s+(SwiftUI|AppKit)\b' Sources/RawCore Sources/EditEngine >/dev/null 2>&1; then
-    grep -rnE '^\s*import\s+(SwiftUI|AppKit)\b' Sources/RawCore Sources/EditEngine >&2
-    fail "Sources/RawCore and Sources/EditEngine must not import SwiftUI or AppKit."
+if grep -rnE '^\s*import\s+(SwiftUI|AppKit)\b' Sources/RawCore Sources/EditEngine Sources/VideoEngine >/dev/null 2>&1; then
+    grep -rnE '^\s*import\s+(SwiftUI|AppKit)\b' Sources/RawCore Sources/EditEngine Sources/VideoEngine >&2
+    fail "Sources/RawCore, Sources/EditEngine and Sources/VideoEngine must not import SwiftUI or AppKit."
 fi
 
 # 5. DevelopPanels must remain pure UI controls (no CLibRaw or FileManager I/O)
@@ -57,10 +57,26 @@ while IFS= read -r flag; do
         fail "Modal sheet flag '$flag' in AppState.swift must be guarded in KeyboardHandler.swift."
 done < <(grep -oE 'is[A-Za-z0-9_]+Presented' Sources/RawLabApp/State/AppState.swift | sort -u)
 
-# 10. No force-try (`try!`) in RawCore or EditEngine
-if grep -rnE '\btry!' Sources/RawCore Sources/EditEngine >/dev/null 2>&1; then
-    grep -rnE '\btry!' Sources/RawCore Sources/EditEngine >&2
-    fail "Sources/RawCore and Sources/EditEngine must not use force-try (try!)."
+# 10. No force-try (`try!`) in RawCore, EditEngine or VideoEngine
+if grep -rnE '\btry!' Sources/RawCore Sources/EditEngine Sources/VideoEngine >/dev/null 2>&1; then
+    grep -rnE '\btry!' Sources/RawCore Sources/EditEngine Sources/VideoEngine >&2
+    fail "Sources/RawCore, Sources/EditEngine and Sources/VideoEngine must not use force-try (try!)."
+fi
+
+# 11. Video zero-copy red line: the render/playback loop must never touch CPU images, CPU pixel
+#     readback, or 8-bit render formats.
+VIDEO_HOT_PATH=(Sources/VideoEngine/Render Sources/VideoEngine/Playback)
+ZERO_COPY_PATTERN='\b(CGImage|NSImage|CIImage|CVPixelBufferLockBaseAddress|copyCGImage)\b|getBytes\s*\(|\.(rgba8Unorm|bgra8Unorm)(_srgb)?\b'
+if grep -rnE "$ZERO_COPY_PATTERN" "${VIDEO_HOT_PATH[@]}" >/dev/null 2>&1; then
+    grep -rnE "$ZERO_COPY_PATTERN" "${VIDEO_HOT_PATH[@]}" >&2
+    fail "Video render/playback hot path must stay zero-copy and >= 10-bit (no CGImage/NSImage/CIImage, CPU readback or 8-bit formats)."
+fi
+
+# 12. No forced casts or force-try anywhere in the video stack (engine + app video views)
+VIDEO_STACK=(Sources/VideoEngine Sources/RawLabApp/Views/Video)
+if grep -rnE '\bas!|\btry!' "${VIDEO_STACK[@]}" >/dev/null 2>&1; then
+    grep -rnE '\bas!|\btry!' "${VIDEO_STACK[@]}" >&2
+    fail "Video stack must not use forced casts (as!) or force-try (try!)."
 fi
 
 echo "lint.sh: all architectural and safety checks passed."

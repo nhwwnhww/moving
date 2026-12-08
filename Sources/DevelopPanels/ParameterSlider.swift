@@ -1,11 +1,11 @@
 import AppKit
 import SwiftUI
 
-enum SliderScale {
+public enum SliderScale {
     case linear
     case logarithmic
 
-    func fraction(for value: Double, in range: ClosedRange<Double>) -> Double {
+    public func fraction(for value: Double, in range: ClosedRange<Double>) -> Double {
         let clamped = min(max(value, range.lowerBound), range.upperBound)
         switch self {
         case .linear:
@@ -20,7 +20,7 @@ enum SliderScale {
         }
     }
 
-    func value(for fraction: Double, in range: ClosedRange<Double>) -> Double {
+    public func value(for fraction: Double, in range: ClosedRange<Double>) -> Double {
         let f = min(max(fraction, 0), 1)
         switch self {
         case .linear:
@@ -33,7 +33,7 @@ enum SliderScale {
     }
 }
 
-struct ParameterSlider: View {
+public struct ParameterSlider: View {
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -47,6 +47,34 @@ struct ParameterSlider: View {
     var onReset: (() -> Void)? = nil
     let onEditingChanged: (Bool) -> Void
 
+    public init(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        defaultValue: Double,
+        step: Double = 1.0,
+        decimals: Int = 0,
+        unitSuffix: String = "",
+        showPlusSign: Bool = false,
+        scale: SliderScale = .linear,
+        trackGradient: LinearGradient? = nil,
+        onReset: (() -> Void)? = nil,
+        onEditingChanged: @escaping (Bool) -> Void
+    ) {
+        self.title = title
+        self._value = value
+        self.range = range
+        self.defaultValue = defaultValue
+        self.step = step
+        self.decimals = decimals
+        self.unitSuffix = unitSuffix
+        self.showPlusSign = showPlusSign
+        self.scale = scale
+        self.trackGradient = trackGradient
+        self.onReset = onReset
+        self.onEditingChanged = onEditingChanged
+    }
+
     @State private var isDragging = false
     @State private var dragStartFraction: Double = 0
     @State private var dragLastTranslationX: CGFloat = 0
@@ -59,7 +87,7 @@ struct ParameterSlider: View {
     @State private var lastTrackTapTime: TimeInterval = 0
     @State private var lastTrackTapX: CGFloat = 0
 
-    var body: some View {
+    public var body: some View {
         VStack(spacing: 3) {
             HStack(spacing: 6) {
                 Text(title)

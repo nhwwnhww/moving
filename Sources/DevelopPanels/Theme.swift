@@ -1,37 +1,37 @@
 import SwiftUI
 
-enum DevelopTheme {
-    static let panelBackground = Color(red: 0.149, green: 0.149, blue: 0.149) // #262626
-    static let sectionHeaderBackground = Color(red: 0.184, green: 0.184, blue: 0.184) // #2F2F2F
-    static let wellBackground = Color(red: 0.102, green: 0.102, blue: 0.102) // #1A1A1A
-    static let fieldBackground = Color(red: 0.118, green: 0.118, blue: 0.118) // #1E1E1E
-    static let border = Color.white.opacity(0.08)
-    static let divider = Color.black.opacity(0.45)
+public enum DevelopTheme {
+    public static let panelBackground = Color(red: 0.149, green: 0.149, blue: 0.149) // #262626
+    public static let sectionHeaderBackground = Color(red: 0.184, green: 0.184, blue: 0.184) // #2F2F2F
+    public static let wellBackground = Color(red: 0.102, green: 0.102, blue: 0.102) // #1A1A1A
+    public static let fieldBackground = Color(red: 0.118, green: 0.118, blue: 0.118) // #1E1E1E
+    public static let border = Color.white.opacity(0.08)
+    public static let divider = Color.black.opacity(0.45)
 
-    static let labelPrimary = Color(white: 0.85)
-    static let labelSecondary = Color(white: 0.65)
-    static let labelMuted = Color(white: 0.45)
-    static let accent = Color(red: 0.35, green: 0.62, blue: 0.95)
+    public static let labelPrimary = Color(white: 0.85)
+    public static let labelSecondary = Color(white: 0.65)
+    public static let labelMuted = Color(white: 0.45)
+    public static let accent = Color(red: 0.35, green: 0.62, blue: 0.95)
 
-    static let sliderTrackDefault = Color(white: 0.30)
-    static let sliderTrackFill = Color(white: 0.56)
-    static let sliderThumb = Color(white: 0.90)
+    public static let sliderTrackDefault = Color(white: 0.30)
+    public static let sliderTrackFill = Color(white: 0.56)
+    public static let sliderThumb = Color(white: 0.90)
 
-    static let sectionHeaderFont = Font.system(size: 11.5, weight: .semibold)
-    static let subheaderFont = Font.system(size: 10.5, weight: .semibold)
-    static let labelFont = Font.system(size: 11, weight: .regular)
-    static let valueFont = Font.system(size: 11, weight: .regular).monospacedDigit()
-    static let smallActionFont = Font.system(size: 10.5, weight: .medium)
+    public static let sectionHeaderFont = Font.system(size: 11.5, weight: .semibold)
+    public static let subheaderFont = Font.system(size: 10.5, weight: .semibold)
+    public static let labelFont = Font.system(size: 11, weight: .regular)
+    public static let valueFont = Font.system(size: 11, weight: .regular).monospacedDigit()
+    public static let smallActionFont = Font.system(size: 10.5, weight: .medium)
 }
 
-struct PanelSection<Content: View>: View {
+public struct PanelSection<Content: View>: View {
     let title: String
     @Binding var isExpanded: Bool
     var isModified: Bool = false
     let onReset: (() -> Void)?
     @ViewBuilder let content: () -> Content
 
-    init(
+    public init(
         title: String,
         isExpanded: Binding<Bool>,
         isModified: Bool = false,
@@ -45,7 +45,7 @@ struct PanelSection<Content: View>: View {
         self.content = content
     }
 
-    var body: some View {
+    public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Button {
