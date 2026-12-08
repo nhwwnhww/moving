@@ -8,183 +8,49 @@ struct LibraryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            filterToolbar
+            LibraryFilterBar(
+                flagFilter: $appState.flagFilter,
+                minimumRating: $appState.minimumRating,
+                thumbnailSize: $appState.thumbnailSize,
+                totalCount: appState.photos.count,
+                filteredCount: appState.filteredPhotos.count,
+                selectedCount: appState.selectedPhotoIDs.count,
+                rejectedCount: appState.rejectedPhotos.count,
+                itemNounPlural: "Photos",
+                sizeIconSystemName: "photo",
+                onDeleteSelected: { appState.requestDeleteSelectedPhotos() },
+                onDeleteRejected: { appState.requestDeleteRejectedPhotos() }
+            )
             Divider().background(Color(white: 0.1))
 
             if appState.photos.isEmpty {
-                emptyState
+                MediaEmptyStateView(
+                    systemImage: "photo.on.rectangle.angled",
+                    title: "No Photos Imported",
+                    subtitle: "Import a folder or drag and drop Canon .CR3, RAW, JPEG, HEIC, or TIFF files here.",
+                    actionTitle: "Import Folder or Photos…",
+                    actionSystemImage: "folder.badge.plus",
+                    isProminent: true,
+                    action: { appState.importViaPanel() }
+                )
             } else if appState.filteredPhotos.isEmpty {
-                noMatchesState
+                MediaEmptyStateView(
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    title: "No photos match the current filter",
+                    subtitle: "",
+                    actionTitle: "Reset Filters",
+                    actionSystemImage: nil,
+                    isProminent: false,
+                    action: {
+                        appState.flagFilter = .all
+                        appState.minimumRating = 0
+                    }
+                )
             } else {
                 gridContent
             }
         }
         .background(Color(white: 0.12))
-    }
-
-    private var filterToolbar: some View {
-        HStack(spacing: 16) {
-            // Flag filter
-            HStack(spacing: 4) {
-                Text("Flag:")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(white: 0.6))
-                ForEach(FlagFilter.allCases) { filter in
-                    let active = appState.flagFilter == filter
-                    Button {
-                        appState.flagFilter = filter
-                    } label: {
-                        Text(filter.rawValue)
-                            .font(.system(size: 11, weight: active ? .semibold : .regular))
-                            .foregroundColor(active ? .white : Color(white: 0.68))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(active ? Color(white: 0.28) : Color(white: 0.18))
-                            .cornerRadius(4)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Divider()
-                .frame(height: 16)
-                .background(Color(white: 0.22))
-
-            // Star rating filter
-            HStack(spacing: 4) {
-                Text("Rating ≥")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(white: 0.6))
-                HStack(spacing: 2) {
-                    ForEach(1...5, id: \.self) { star in
-                        Button {
-                            appState.minimumRating = (appState.minimumRating == star) ? 0 : star
-                        } label: {
-                            Image(systemName: star <= appState.minimumRating ? "star.fill" : "star")
-                                .font(.system(size: 11))
-                                .foregroundColor(star <= appState.minimumRating ? .yellow : Color(white: 0.45))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                if appState.minimumRating > 0 {
-                    Button("Clear") {
-                        appState.minimumRating = 0
-                    }
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(white: 0.65))
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Spacer()
-
-            if !appState.photos.isEmpty {
-                Text("\(appState.filteredPhotos.count) of \(appState.photos.count) shown · \(appState.selectedPhotoIDs.count) selected")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(white: 0.58))
-
-                Divider()
-                    .frame(height: 16)
-                    .background(Color(white: 0.22))
-
-                Button {
-                    appState.requestDeleteSelectedPhotos()
-                } label: {
-                    Label("Delete", systemImage: "trash")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(appState.selectedPhotoIDs.isEmpty ? Color(white: 0.4) : Color(white: 0.85))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color(white: 0.20))
-                        .cornerRadius(4)
-                }
-                .buttonStyle(.plain)
-                .disabled(appState.selectedPhotoIDs.isEmpty)
-                .help("Delete Selected Photos (Delete / Cmd+Delete)")
-
-                if appState.hasRejectedPhotos {
-                    Button {
-                        appState.requestDeleteRejectedPhotos()
-                    } label: {
-                        Label("Delete Rejected (\(appState.rejectedPhotos.count))", systemImage: "trash.slash")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.orange)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(white: 0.20))
-                            .cornerRadius(4)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Delete All Rejected Photos")
-                }
-            }
-
-            // Thumbnail size slider
-            HStack(spacing: 6) {
-                Image(systemName: "photo")
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(white: 0.55))
-                Slider(value: $appState.thumbnailSize, in: 120...340, step: 10)
-                    .frame(width: 110)
-                    .controlSize(.small)
-                Image(systemName: "photo")
-                    .font(.system(size: 14))
-                    .foregroundColor(Color(white: 0.55))
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color(white: 0.15))
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 14) {
-            Spacer()
-            Image(systemName: "photo.on.rectangle.angled")
-                .font(.system(size: 46))
-                .foregroundColor(Color(white: 0.4))
-            Text("No Photos Imported")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(Color(white: 0.85))
-            Text("Import a folder or drag and drop Canon .CR3, RAW, JPEG, HEIC, or TIFF files here.")
-                .font(.system(size: 12))
-                .foregroundColor(Color(white: 0.55))
-            Button {
-                appState.importViaPanel()
-            } label: {
-                Label("Import Folder or Photos…", systemImage: "folder.badge.plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor)
-                    .foregroundColor(.white)
-                    .cornerRadius(6)
-            }
-            .buttonStyle(.plain)
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var noMatchesState: some View {
-        VStack(spacing: 10) {
-            Spacer()
-            Image(systemName: "line.3.horizontal.decrease.circle")
-                .font(.system(size: 34))
-                .foregroundColor(Color(white: 0.45))
-            Text("No photos match the current filter")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(Color(white: 0.78))
-            Button("Reset Filters") {
-                appState.flagFilter = .all
-                appState.minimumRating = 0
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var gridContent: some View {
@@ -288,7 +154,7 @@ struct LibraryThumbnailCell: View {
                 VStack {
                     HStack {
                         Button(action: onCycleFlag) {
-                            flagBadge
+                            MediaFlagBadgeView(flag: photo.flag)
                         }
                         .buttonStyle(.plain)
 
@@ -341,7 +207,7 @@ struct LibraryThumbnailCell: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    starRow
+                    MediaStarRatingRow(rating: photo.rating, onSetRating: onSetRating)
                 }
 
                 if let meta = photo.metadata {
@@ -377,69 +243,13 @@ struct LibraryThumbnailCell: View {
             onSelect(flags.contains(.command), flags.contains(.shift))
         }
         .contextMenu {
-            let targets = contextTargets()
-            let count = targets.count
-            if photo.isMissing {
-                Button("Locate Original…") {
-                    onLocateOriginal(photo)
-                }
-                Divider()
-            }
-            Button("Remove from Library\(count > 1 ? " (\(count))" : "")") {
-                onRemoveFromLibrary(targets)
-            }
-            Button("Move to Trash…\(count > 1 ? " (\(count))" : "")", role: .destructive) {
-                onRequestMoveToTrash(targets)
-            }
-            let onlineURLs = targets.filter { !$0.isMissing }.map(\.url)
-            if !onlineURLs.isEmpty {
-                Divider()
-                Button("Reveal in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting(onlineURLs)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var flagBadge: some View {
-        switch photo.flag {
-        case .pick:
-            Image(systemName: "flag.fill")
-                .font(.system(size: 10))
-                .foregroundColor(.white)
-                .padding(4)
-                .background(Color.green.opacity(0.75))
-                .cornerRadius(4)
-        case .reject:
-            Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(.white)
-                .padding(4)
-                .background(Color.red.opacity(0.8))
-                .cornerRadius(4)
-        case .none:
-            Image(systemName: "flag")
-                .font(.system(size: 10))
-                .foregroundColor(Color(white: 0.75))
-                .padding(4)
-                .background(Color.black.opacity(0.45))
-                .cornerRadius(4)
-        }
-    }
-
-    private var starRow: some View {
-        HStack(spacing: 1) {
-            ForEach(1...5, id: \.self) { star in
-                Button {
-                    onSetRating(photo.rating == star ? 0 : star)
-                } label: {
-                    Image(systemName: star <= photo.rating ? "star.fill" : "star")
-                        .font(.system(size: 9))
-                        .foregroundColor(star <= photo.rating ? .yellow : Color(white: 0.42))
-                }
-                .buttonStyle(.plain)
-            }
+            MediaContextMenuContent(
+                item: photo,
+                contextTargets: contextTargets,
+                onLocateOriginal: onLocateOriginal,
+                onRemoveFromLibrary: onRemoveFromLibrary,
+                onRequestMoveToTrash: onRequestMoveToTrash
+            )
         }
     }
 

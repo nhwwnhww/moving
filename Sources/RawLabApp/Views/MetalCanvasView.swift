@@ -378,12 +378,6 @@ final class MetalCanvasRenderer: NSObject, MTKViewDelegate {
     }
 }
 
-private final class NonInteractiveCanvasMTKView: MTKView {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-}
-
 struct MetalDevelopCanvasView: NSViewRepresentable {
     let frameBus: CanvasFrameBus
     let zoomState: ZoomController
@@ -396,27 +390,18 @@ struct MetalDevelopCanvasView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> MTKView {
-        let view = NonInteractiveCanvasMTKView(
+        let view = NonInteractiveMTKView(
             frame: CGRect(origin: .zero, size: canvasPointSize),
             device: RenderContext.shared.metalDevice
         )
-        view.framebufferOnly = false
-        view.colorPixelFormat = .rgba16Float
-        view.colorspace = RenderContext.shared.displayColorSpace
-        view.isPaused = true
-        view.enableSetNeedsDisplay = false
-        view.autoResizeDrawable = true
-        view.wantsLayer = true
-        view.layer?.isOpaque = true
-
-        if let metalLayer = view.layer as? CAMetalLayer {
-            metalLayer.colorspace = RenderContext.shared.displayColorSpace
-            metalLayer.pixelFormat = .rgba16Float
-            metalLayer.framebufferOnly = false
-            metalLayer.presentsWithTransaction = false
-            metalLayer.maximumDrawableCount = 3
-            metalLayer.displaySyncEnabled = true
-        }
+        // Photo Mode renders CoreImage graphs via CIRenderDestination, requiring framebufferOnly: false.
+        MetalSurfaceHost.configureHighPrecisionSurface(
+            view,
+            colorSpace: RenderContext.shared.displayColorSpace,
+            pixelFormat: .rgba16Float,
+            framebufferOnly: false,
+            isPaused: true
+        )
 
         context.coordinator.bind(frameBus: frameBus, zoomState: zoomState)
         context.coordinator.attach(to: view)

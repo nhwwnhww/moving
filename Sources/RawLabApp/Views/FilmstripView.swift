@@ -8,55 +8,31 @@ struct FilmstripView: View {
     var body: some View {
         let items = appState.filteredPhotos.isEmpty ? appState.photos : appState.filteredPhotos
 
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: true) {
-                LazyHStack(spacing: 8) {
-                    ForEach(items) { photo in
-                        FilmstripItemView(
-                            photo: photo,
-                            isSelected: appState.selectedPhotoIDs.contains(photo.id),
-                            isActive: appState.activePhotoID == photo.id,
-                            onSelect: { cmd, shift in
-                                appState.selectPhoto(photo, commandDown: cmd, shiftDown: shift)
-                            },
-                            onDoubleClick: {
-                                appState.openInDevelop(photo)
-                            },
-                            contextTargets: {
-                                appState.contextTargets(for: photo)
-                            },
-                            onRemoveFromLibrary: { targets in
-                                appState.removePhotosFromLibrary(targets)
-                            },
-                            onRequestMoveToTrash: { targets in
-                                appState.requestDeletePhotos(targets)
-                            },
-                            onLocateOriginal: { target in
-                                appState.relocateMissingPhoto(target)
-                            }
-                        )
-                        .id(photo.id)
-                    }
+        MediaStripContainer(items: items, activeID: appState.activePhotoID) { photo in
+            FilmstripItemView(
+                photo: photo,
+                isSelected: appState.selectedPhotoIDs.contains(photo.id),
+                isActive: appState.activePhotoID == photo.id,
+                onSelect: { cmd, shift in
+                    appState.selectPhoto(photo, commandDown: cmd, shiftDown: shift)
+                },
+                onDoubleClick: {
+                    appState.openInDevelop(photo)
+                },
+                contextTargets: {
+                    appState.contextTargets(for: photo)
+                },
+                onRemoveFromLibrary: { targets in
+                    appState.removePhotosFromLibrary(targets)
+                },
+                onRequestMoveToTrash: { targets in
+                    appState.requestDeletePhotos(targets)
+                },
+                onLocateOriginal: { target in
+                    appState.relocateMissingPhoto(target)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-            }
-            .onChange(of: appState.activePhotoID) { _, newID in
-                if let newID {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(newID, anchor: .center)
-                    }
-                }
-            }
+            )
         }
-        .frame(height: 102)
-        .background(Color(white: 0.14))
-        .overlay(
-            Rectangle()
-                .frame(height: 1)
-                .foregroundColor(Color(white: 0.08)),
-            alignment: .top
-        )
     }
 }
 
@@ -142,27 +118,13 @@ private struct FilmstripItemView: View {
             onSelect(flags.contains(.command), flags.contains(.shift))
         }
         .contextMenu {
-            let targets = contextTargets()
-            let count = targets.count
-            if photo.isMissing {
-                Button("Locate Original…") {
-                    onLocateOriginal(photo)
-                }
-                Divider()
-            }
-            Button("Remove from Library\(count > 1 ? " (\(count))" : "")") {
-                onRemoveFromLibrary(targets)
-            }
-            Button("Move to Trash…\(count > 1 ? " (\(count))" : "")", role: .destructive) {
-                onRequestMoveToTrash(targets)
-            }
-            let onlineURLs = targets.filter { !$0.isMissing }.map(\.url)
-            if !onlineURLs.isEmpty {
-                Divider()
-                Button("Reveal in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting(onlineURLs)
-                }
-            }
+            MediaContextMenuContent(
+                item: photo,
+                contextTargets: contextTargets,
+                onLocateOriginal: onLocateOriginal,
+                onRemoveFromLibrary: onRemoveFromLibrary,
+                onRequestMoveToTrash: onRequestMoveToTrash
+            )
         }
     }
 }

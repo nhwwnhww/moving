@@ -5,6 +5,7 @@ import EditEngine
 import Foundation
 import RawCore
 import UniformTypeIdentifiers
+import VideoEngine
 
 @MainActor
 final class ZoomController: ObservableObject {
@@ -41,6 +42,9 @@ final class CanvasFrameBus {
 
 @MainActor
 final class AppState: ObservableObject {
+    @Published var mediaMode: MediaMode = .photo
+    let videoWorkspace = VideoWorkspaceState()
+
     @Published var photos: [PhotoItem] = []
     @Published var activePhotoID: UUID? {
         didSet {
@@ -188,13 +192,12 @@ final class AppState: ObservableObject {
     @Published var workspaceDirectory: URL?
     @Published var isWorkspaceSetupPresented: Bool = false
     @Published var pendingDeletePhotos: [PhotoItem] = []
+    @Published var pendingDeleteVideos: [VideoItem] = []
     @Published var pendingDeleteTitle: String = ""
     @Published var isDeleteConfirmationPresented: Bool = false
     @Published var isImporting: Bool = false
     @Published var statusMessage: String?
 
-    private static let workspaceDefaultsKey = "RawLab.workspaceDirectoryPath"
-    private static let workspaceBookmarkDefaultsKey = "RawLab.workspaceDirectoryBookmark"
     private var workspaceSecurityScopedURL: URL?
     private var pendingImportURLs: [URL]?
     private var pendingOpenImportPanel: Bool = false
@@ -283,17 +286,17 @@ final class AppState: ObservableObject {
     private var isRestoringCatalog: Bool = false
     private var statusClearTask: Task<Void, Never>?
     private var loadingQueueTask: Task<Void, Never>?
+    private var videoWorkspaceChangeCancellable: AnyCancellable?
 
     init() {
+        configureVideoWorkspaceCallbacks()
+
         var resolvedDir: URL?
-        if let bookmark = UserDefaults.standard.data(forKey: Self.workspaceBookmarkDefaultsKey),
-           let resolved = CatalogStore.resolveBookmark(bookmark) {
-            if resolved.isSecurityScoped, resolved.url.startAccessingSecurityScopedResource() {
-                self.workspaceSecurityScopedURL = resolved.url
-            }
+        var resolvedFromLegacyKey = false
+        if let resolved = Self.resolveSavedWorkspaceLocation(from: .standard) {
+            self.workspaceSecurityScopedURL = resolved.securityScopedURL
             resolvedDir = resolved.url
-        } else if let savedPath = UserDefaults.standard.string(forKey: Self.workspaceDefaultsKey) {
-            resolvedDir = URL(fileURLWithPath: savedPath, isDirectory: true)
+            resolvedFromLegacyKey = resolved.fromLegacyKey
         }
 
         if let url = resolvedDir {
@@ -302,16 +305,86 @@ final class AppState: ObservableObject {
                 let standardized = url.standardizedFileURL
                 self.workspaceDirectory = standardized
                 SidecarStore.storageDirectory = standardized
+                if resolvedFromLegacyKey {
+                    Self.persistWorkspaceDefaults(for: standardized)
+                }
                 reloadLensProfiles(from: standardized)
                 loadCatalog(from: standardized)
                 return
             }
         }
 
-        UserDefaults.standard.removeObject(forKey: Self.workspaceDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.workspaceBookmarkDefaultsKey)
+        Self.clearSavedWorkspaceDefaults(from: .standard)
         SidecarStore.storageDirectory = nil
         reloadLensProfiles(from: nil)
+    }
+
+    private func configureVideoWorkspaceCallbacks() {
+        videoWorkspaceChangeCancellable = videoWorkspace.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        videoWorkspace.workspaceDirectoryProvider = { [weak self] in
+            self?.workspaceDirectory
+        }
+        videoWorkspace.onCatalogDirty = { [weak self] in
+            self?.scheduleCatalogSave()
+        }
+        videoWorkspace.onOpenDevelop = { [weak self] in
+            self?.setModule(.develop)
+        }
+        videoWorkspace.onRequestImport = { [weak self] in
+            self?.importViaPanel()
+        }
+        videoWorkspace.onRequestDeleteConfirmation = { [weak self] targets, title in
+            self?.presentVideoDeleteConfirmation(for: targets, title: title)
+        }
+        videoWorkspace.onStatusToast = { [weak self] message in
+            self?.showToast(message)
+        }
+    }
+
+    private static func resolveSavedWorkspaceLocation(
+        from defaults: UserDefaults
+    ) -> (url: URL, securityScopedURL: URL?, fromLegacyKey: Bool)? {
+        let bookmarkKeys = [
+            (BrandIdentity.workspaceBookmarkDefaultsKey, false),
+            (BrandIdentity.legacyWorkspaceBookmarkDefaultsKey, true),
+        ]
+        for (key, isLegacy) in bookmarkKeys {
+            if let bookmark = defaults.data(forKey: key),
+               let resolved = CatalogStore.resolveBookmark(bookmark) {
+                var scopedURL: URL?
+                if resolved.isSecurityScoped && resolved.url.startAccessingSecurityScopedResource() {
+                    scopedURL = resolved.url
+                }
+                return (resolved.url, scopedURL, isLegacy)
+            }
+        }
+        let pathKeys = [
+            (BrandIdentity.workspacePathDefaultsKey, false),
+            (BrandIdentity.legacyWorkspacePathDefaultsKey, true),
+        ]
+        for (key, isLegacy) in pathKeys {
+            if let savedPath = defaults.string(forKey: key) {
+                return (URL(fileURLWithPath: savedPath, isDirectory: true), nil, isLegacy)
+            }
+        }
+        return nil
+    }
+
+    private static func persistWorkspaceDefaults(for url: URL, in defaults: UserDefaults = .standard) {
+        defaults.set(url.path, forKey: BrandIdentity.workspacePathDefaultsKey)
+        if let bookmark = CatalogStore.createBookmark(for: url) {
+            defaults.set(bookmark, forKey: BrandIdentity.workspaceBookmarkDefaultsKey)
+        }
+    }
+
+    private static func clearSavedWorkspaceDefaults(from defaults: UserDefaults) {
+        defaults.removeObject(forKey: BrandIdentity.workspacePathDefaultsKey)
+        defaults.removeObject(forKey: BrandIdentity.workspaceBookmarkDefaultsKey)
+        defaults.removeObject(forKey: BrandIdentity.legacyWorkspacePathDefaultsKey)
+        defaults.removeObject(forKey: BrandIdentity.legacyWorkspaceBookmarkDefaultsKey)
     }
 
     deinit {
@@ -480,15 +553,7 @@ final class AppState: ObservableObject {
     }
 
     var filteredPhotos: [PhotoItem] {
-        photos.filter { photo in
-            if photo.rating < minimumRating { return false }
-            switch flagFilter {
-            case .all: return true
-            case .picked: return photo.flag == .pick
-            case .unflagged: return photo.flag == .none
-            case .rejected: return photo.flag == .reject
-            }
-        }
+        MediaFilterEngine.filter(photos, flagFilter: flagFilter, minimumRating: minimumRating)
     }
 
     var targetPhotosForBatchAction: [PhotoItem] {
@@ -517,11 +582,45 @@ final class AppState: ObservableObject {
     }
 
     func contextTargets(for photo: PhotoItem) -> [PhotoItem] {
-        if selectedPhotoIDs.contains(photo.id) {
-            let selected = photos.filter { selectedPhotoIDs.contains($0.id) }
-            if !selected.isEmpty { return selected }
+        MediaFilterEngine.contextTargets(for: photo, in: photos, selectedIDs: selectedPhotoIDs)
+    }
+
+    // MARK: - Global Media Mode (Photo | Video)
+
+    func setMediaMode(_ mode: MediaMode) {
+        guard mediaMode != mode else { return }
+        if isDeleteConfirmationPresented {
+            cancelPendingDelete()
         }
-        return [photo]
+
+        switch mode {
+        case .photo:
+            videoWorkspace.deactivateFromDevelop()
+            videoWorkspace.releasePlaybackResources()
+            mediaMode = .photo
+            if activeModule == .develop {
+                if activePhotoID == nil, let first = filteredPhotos.first ?? photos.first {
+                    activePhotoID = first.id
+                    selectedPhotoIDs = [first.id]
+                }
+                if let photo = activePhoto {
+                    presentImmediateCachedPreviewIfAvailable(for: photo)
+                }
+                scheduleRender(immediatePreview: true)
+            }
+        case .video:
+            isCropToolActive = false
+            isFullscreenPreview = false
+            hoveredMaskID = nil
+            showMaskOverlay = false
+            cancelRenders()
+            mediaMode = .video
+            videoWorkspace.ensureEngineInitialized()
+            if activeModule == .develop {
+                videoWorkspace.activateForDevelop()
+            }
+        }
+        scheduleCatalogSave()
     }
 
     // MARK: - Workspace Data Folder
@@ -538,10 +637,7 @@ final class AppState: ObservableObject {
         SidecarStore.storageDirectory = standardized
         workspaceDirectory = standardized
         reloadLensProfiles(from: standardized)
-        UserDefaults.standard.set(standardized.path, forKey: Self.workspaceDefaultsKey)
-        if let bookmark = CatalogStore.createBookmark(for: standardized) {
-            UserDefaults.standard.set(bookmark, forKey: Self.workspaceBookmarkDefaultsKey)
-        }
+        Self.persistWorkspaceDefaults(for: standardized)
         loadCatalog(from: standardized)
     }
 
@@ -569,6 +665,8 @@ final class AppState: ObservableObject {
         showMaskOverlay = false
         isMaskingMode = false
 
+        videoWorkspace.resetForCatalogLoad()
+
         isRestoringCatalog = true
         defer { isRestoringCatalog = false }
 
@@ -578,37 +676,25 @@ final class AppState: ObservableObject {
                 minimumRating = max(0, min(5, doc.filterState.minimumRating))
                 thumbnailSize = max(120, min(340, doc.filterState.thumbnailSize))
 
-                let fm = FileManager.default
                 var restoredItems: [PhotoItem] = []
                 restoredItems.reserveCapacity(doc.photos.count)
-                var seenPaths = Set<String>()
+                var seenPhotoPaths = Set<String>()
 
                 for var record in doc.photos {
-                    var resolvedURL = URL(fileURLWithPath: record.originalPath).standardizedFileURL
-                    var scopedURL: URL?
+                    let resolved = MediaBookmarkResolver.resolve(
+                        originalPath: record.originalPath,
+                        bookmarkData: record.bookmarkData
+                    )
+                    record.bookmarkData = resolved.refreshedBookmark
+                    let stdPath = resolved.url.path
+                    guard !seenPhotoPaths.contains(stdPath) else { continue }
+                    seenPhotoPaths.insert(stdPath)
 
-                    if let bookmark = record.bookmarkData,
-                       let resolved = CatalogStore.resolveBookmark(bookmark) {
-                        if resolved.isSecurityScoped && resolved.url.startAccessingSecurityScopedResource() {
-                            scopedURL = resolved.url
-                        }
-                        resolvedURL = resolved.url.standardizedFileURL
-                        if resolved.isStale, fm.fileExists(atPath: resolvedURL.path),
-                           let refreshed = CatalogStore.createBookmark(for: resolvedURL) {
-                            record.bookmarkData = refreshed
-                        }
-                    }
-
-                    let stdPath = resolvedURL.path
-                    guard !seenPaths.contains(stdPath) else { continue }
-                    seenPaths.insert(stdPath)
-
-                    let exists = fm.fileExists(atPath: stdPath)
                     let item = PhotoItem(
                         record: record,
-                        resolvedURL: resolvedURL,
-                        isMissing: !exists,
-                        securityScopedURL: scopedURL
+                        resolvedURL: resolved.url,
+                        isMissing: resolved.isMissing,
+                        securityScopedURL: resolved.securityScopedURL
                     )
                     restoredItems.append(item)
                 }
@@ -626,9 +712,47 @@ final class AppState: ObservableObject {
                     selectedPhotoIDs = []
                 }
 
-                if activeModule == .develop && activePhotoID != nil {
+                var restoredVideos: [VideoItem] = []
+                restoredVideos.reserveCapacity(doc.videos.count)
+                var seenVideoPaths = Set<String>()
+
+                for var record in doc.videos {
+                    let resolved = MediaBookmarkResolver.resolve(
+                        originalPath: record.originalPath,
+                        bookmarkData: record.bookmarkData
+                    )
+                    record.bookmarkData = resolved.refreshedBookmark
+                    let stdPath = resolved.url.path
+                    guard !seenVideoPaths.contains(stdPath) else { continue }
+                    seenVideoPaths.insert(stdPath)
+
+                    let video = VideoItem(
+                        record: record,
+                        resolvedURL: resolved.url,
+                        isMissing: resolved.isMissing,
+                        securityScopedURL: resolved.securityScopedURL
+                    )
+                    restoredVideos.append(video)
+                }
+
+                mediaMode = doc.mediaMode
+                videoWorkspace.restore(
+                    videos: restoredVideos,
+                    activeVideoID: doc.activeVideoID,
+                    timeline: doc.timeline,
+                    filterState: doc.filterState,
+                    workspaceDir: directory
+                )
+
+                if mediaMode == .video {
+                    videoWorkspace.ensureEngineInitialized()
+                    if activeModule == .develop {
+                        videoWorkspace.activateForDevelop()
+                    }
+                } else if activeModule == .develop && activePhotoID != nil {
                     scheduleRender(immediatePreview: true)
                 }
+
                 if !restoredItems.isEmpty {
                     let prioritized: [PhotoItem]
                     if let activeID = activePhotoID,
@@ -644,13 +768,25 @@ final class AppState: ObservableObject {
                     loadItemsInBackground(prioritized)
                 }
 
-                let missingCount = restoredItems.filter(\.isMissing).count
-                if restoredItems.isEmpty {
+                let missingPhotos = restoredItems.filter(\.isMissing).count
+                let missingVideos = restoredVideos.filter(\.isMissing).count
+                let totalMissing = missingPhotos + missingVideos
+                if restoredItems.isEmpty && restoredVideos.isEmpty {
                     showToast("Opened empty catalog: \(directory.lastPathComponent)")
-                } else if missingCount > 0 {
-                    showToast("Restored \(restoredItems.count) photo(s) (\(missingCount) missing)")
                 } else {
-                    showToast("Restored \(restoredItems.count) photo(s) from \(directory.lastPathComponent)")
+                    var parts: [String] = []
+                    if !restoredItems.isEmpty {
+                        parts.append("\(restoredItems.count) photo\(restoredItems.count == 1 ? "" : "s")")
+                    }
+                    if !restoredVideos.isEmpty {
+                        parts.append("\(restoredVideos.count) clip\(restoredVideos.count == 1 ? "" : "s")")
+                    }
+                    let summary = parts.joined(separator: ", ")
+                    if totalMissing > 0 {
+                        showToast("Restored \(summary) (\(totalMissing) missing)")
+                    } else {
+                        showToast("Restored \(summary) from \(directory.lastPathComponent)")
+                    }
                 }
             } else {
                 photos = []
@@ -659,6 +795,7 @@ final class AppState: ObservableObject {
                 flagFilter = .all
                 minimumRating = 0
                 thumbnailSize = 180
+                mediaMode = .photo
                 try? CatalogStore.save(CatalogDocument(), to: directory)
                 showToast("Initialized catalog in \(directory.lastPathComponent)")
             }
@@ -666,6 +803,7 @@ final class AppState: ObservableObject {
             photos = []
             activePhotoID = nil
             selectedPhotoIDs = []
+            mediaMode = .photo
             showToast("Failed to load catalog: \(error.localizedDescription)")
         }
     }
@@ -693,7 +831,7 @@ final class AppState: ObservableObject {
 
     func presentWorkspaceFolderOpenPanel() -> URL? {
         let panel = NSOpenPanel()
-        panel.title = "Select or Create RawLab Data Folder"
+        panel.title = "Select or Create \(BrandIdentity.displayName) Data Folder"
         panel.prompt = "Use Folder"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -732,7 +870,7 @@ final class AppState: ObservableObject {
         }
 
         let panel = NSOpenPanel()
-        panel.title = "Import Photos or Folder"
+        panel.title = "Import Media or Folder"
         panel.prompt = "Import"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -757,27 +895,34 @@ final class AppState: ObservableObject {
         isImporting = true
 
         Task {
-            let discoveredEntries: [(url: URL, bookmark: Data?)] = await Task.detached(priority: .userInitiated) {
-                Self.discoverSupportedFiles(from: urls).map { fileURL in
-                    let standardized = fileURL.standardizedFileURL
-                    return (standardized, CatalogStore.createBookmark(for: standardized))
-                }
-            }.value
+            let discovered: (photos: [(url: URL, bookmark: Data?)], videos: [(url: URL, bookmark: Data?)]) =
+                await Task.detached(priority: .userInitiated) {
+                    let partitioned = Self.discoverSupportedFiles(from: urls)
+                    let photoEntries = partitioned.photos.map { fileURL in
+                        let standardized = fileURL.standardizedFileURL
+                        return (standardized, CatalogStore.createBookmark(for: standardized))
+                    }
+                    let videoEntries = partitioned.videos.map { fileURL in
+                        let standardized = fileURL.standardizedFileURL
+                        return (standardized, CatalogStore.createBookmark(for: standardized))
+                    }
+                    return (photoEntries, videoEntries)
+                }.value
 
             var existingByPath: [String: PhotoItem] = [:]
             for item in photos {
                 existingByPath[item.url.standardizedFileURL.path] = item
             }
 
-            var newlyAdded: [PhotoItem] = []
-            var relinkedMissing: [PhotoItem] = []
-            var skippedDuplicates = 0
-            var seenBatchPaths = Set<String>()
+            var newlyAddedPhotos: [PhotoItem] = []
+            var relinkedPhotos: [PhotoItem] = []
+            var skippedPhotoDuplicates = 0
+            var seenBatchPhotoPaths = Set<String>()
 
-            for entry in discoveredEntries {
+            for entry in discovered.photos {
                 let path = entry.url.path
-                guard !seenBatchPaths.contains(path) else { continue }
-                seenBatchPaths.insert(path)
+                guard !seenBatchPhotoPaths.contains(path) else { continue }
+                seenBatchPhotoPaths.insert(path)
 
                 if let existing = existingByPath[path] {
                     if existing.isMissing {
@@ -786,40 +931,69 @@ final class AppState: ObservableObject {
                             bookmarkData: entry.bookmark ?? existing.bookmarkData,
                             securityScopedURL: nil
                         )
-                        relinkedMissing.append(existing)
+                        relinkedPhotos.append(existing)
                     } else {
-                        skippedDuplicates += 1
+                        skippedPhotoDuplicates += 1
                     }
                 } else {
                     let item = PhotoItem(url: entry.url, bookmarkData: entry.bookmark)
-                    newlyAdded.append(item)
+                    newlyAddedPhotos.append(item)
                     existingByPath[path] = item
                 }
             }
 
-            if !newlyAdded.isEmpty {
-                photos.append(contentsOf: newlyAdded)
-                if activePhotoID == nil, let first = newlyAdded.first {
+            if !newlyAddedPhotos.isEmpty {
+                photos.append(contentsOf: newlyAddedPhotos)
+                if activePhotoID == nil, let first = newlyAddedPhotos.first {
                     activePhotoID = first.id
                     selectedPhotoIDs = [first.id]
                 }
             }
 
-            let itemsToLoad = newlyAdded + relinkedMissing
+            let itemsToLoad = newlyAddedPhotos + relinkedPhotos
             if !itemsToLoad.isEmpty {
                 scheduleCatalogSave()
                 loadItemsInBackground(itemsToLoad)
             }
 
-            if !newlyAdded.isEmpty {
-                let dupNote = skippedDuplicates > 0 ? " (\(skippedDuplicates) duplicate skipped)" : ""
-                showToast("Imported \(newlyAdded.count) photo\(newlyAdded.count == 1 ? "" : "s")\(dupNote)")
-            } else if !relinkedMissing.isEmpty {
-                showToast("Relinked \(relinkedMissing.count) photo\(relinkedMissing.count == 1 ? "" : "s")")
-            } else if skippedDuplicates > 0 {
-                showToast("Already in catalog (\(skippedDuplicates) skipped)")
-            } else if discoveredEntries.isEmpty {
-                showToast("No supported image files found")
+            let videoImportResult = videoWorkspace.importVideoEntries(
+                discovered.videos,
+                workspaceDir: workspaceDirectory
+            )
+
+            let importedAnyPhotos = !newlyAddedPhotos.isEmpty || !relinkedPhotos.isEmpty
+            let importedAnyVideos = !videoImportResult.added.isEmpty || !videoImportResult.relinked.isEmpty
+            if importedAnyVideos && !importedAnyPhotos && mediaMode == .photo {
+                setMediaMode(.video)
+            } else if importedAnyPhotos && !importedAnyVideos && mediaMode == .video {
+                setMediaMode(.photo)
+            }
+
+            let totalSkipped = skippedPhotoDuplicates + videoImportResult.skippedDuplicates
+            var summaryParts: [String] = []
+            if !newlyAddedPhotos.isEmpty {
+                summaryParts.append("\(newlyAddedPhotos.count) photo\(newlyAddedPhotos.count == 1 ? "" : "s")")
+            }
+            if !videoImportResult.added.isEmpty {
+                summaryParts.append("\(videoImportResult.added.count) clip\(videoImportResult.added.count == 1 ? "" : "s")")
+            }
+
+            if !summaryParts.isEmpty {
+                let dupNote = totalSkipped > 0 ? " (\(totalSkipped) duplicate skipped)" : ""
+                showToast("Imported \(summaryParts.joined(separator: ", "))\(dupNote)")
+            } else if !relinkedPhotos.isEmpty || !videoImportResult.relinked.isEmpty {
+                var relinkParts: [String] = []
+                if !relinkedPhotos.isEmpty {
+                    relinkParts.append("\(relinkedPhotos.count) photo\(relinkedPhotos.count == 1 ? "" : "s")")
+                }
+                if !videoImportResult.relinked.isEmpty {
+                    relinkParts.append("\(videoImportResult.relinked.count) clip\(videoImportResult.relinked.count == 1 ? "" : "s")")
+                }
+                showToast("Relinked \(relinkParts.joined(separator: ", "))")
+            } else if totalSkipped > 0 {
+                showToast("Already in catalog (\(totalSkipped) skipped)")
+            } else if discovered.photos.isEmpty && discovered.videos.isEmpty {
+                showToast("No supported photo or video files found")
             }
 
             isImporting = false
@@ -856,9 +1030,18 @@ final class AppState: ObservableObject {
         showToast("Relocated: \(item.filename)")
     }
 
-    private nonisolated static func discoverSupportedFiles(from inputURLs: [URL]) -> [URL] {
+    private nonisolated static func discoverSupportedFiles(from inputURLs: [URL]) -> (photos: [URL], videos: [URL]) {
         let fm = FileManager.default
-        var results: [URL] = []
+        var photoResults: [URL] = []
+        var videoResults: [URL] = []
+
+        func appendIfSupported(_ fileURL: URL) {
+            if SupportedFormats.isSupported(fileURL) {
+                photoResults.append(fileURL)
+            } else if VideoSupportedFormats.isSupportedVideo(fileURL) {
+                videoResults.append(fileURL)
+            }
+        }
 
         for url in inputURLs {
             var isDir: ObjCBool = false
@@ -870,19 +1053,18 @@ final class AppState: ObservableObject {
                     options: [.skipsHiddenFiles, .skipsPackageDescendants]
                 ) {
                     for case let fileURL as URL in enumerator {
-                        if SupportedFormats.isSupported(fileURL) {
-                            results.append(fileURL)
-                        }
+                        appendIfSupported(fileURL)
                     }
                 }
-            } else if SupportedFormats.isSupported(url) {
-                results.append(url)
+            } else {
+                appendIfSupported(url)
             }
         }
 
-        return results.sorted {
+        let sortByName: (URL, URL) -> Bool = {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
         }
+        return (photoResults.sorted(by: sortByName), videoResults.sorted(by: sortByName))
     }
 
     private func loadItemsInBackground(_ items: [PhotoItem]) {
@@ -1028,28 +1210,14 @@ final class AppState: ObservableObject {
     // MARK: - Selection & Navigation
 
     func selectPhoto(_ item: PhotoItem, commandDown: Bool = false, shiftDown: Bool = false) {
-        let list = filteredPhotos
-        if shiftDown, let anchorID = activePhotoID,
-           let anchorIndex = list.firstIndex(where: { $0.id == anchorID }),
-           let targetIndex = list.firstIndex(where: { $0.id == item.id }) {
-            let range = min(anchorIndex, targetIndex)...max(anchorIndex, targetIndex)
-            let rangeIDs = list[range].map(\.id)
-            selectedPhotoIDs.formUnion(rangeIDs)
-            activePhotoID = item.id
-        } else if commandDown {
-            if selectedPhotoIDs.contains(item.id) {
-                selectedPhotoIDs.remove(item.id)
-                if activePhotoID == item.id {
-                    activePhotoID = selectedPhotoIDs.first ?? item.id
-                }
-            } else {
-                selectedPhotoIDs.insert(item.id)
-                activePhotoID = item.id
-            }
-        } else {
-            selectedPhotoIDs = [item.id]
-            activePhotoID = item.id
-        }
+        MediaFilterEngine.applySelection(
+            item: item,
+            in: filteredPhotos,
+            selectedIDs: &selectedPhotoIDs,
+            activeID: &activePhotoID,
+            commandDown: commandDown,
+            shiftDown: shiftDown
+        )
 
         onActivePhotoChanged()
     }
@@ -1070,6 +1238,17 @@ final class AppState: ObservableObject {
     func setModule(_ module: AppModule) {
         guard activeModule != module else { return }
         activeModule = module
+
+        if mediaMode == .video {
+            if module == .develop {
+                videoWorkspace.activateForDevelop()
+            } else {
+                isFullscreenPreview = false
+                videoWorkspace.deactivateFromDevelop()
+            }
+            return
+        }
+
         if module == .develop {
             cancelRenders()
             resetZoom()
@@ -1099,34 +1278,59 @@ final class AppState: ObservableObject {
     }
 
     func selectNextPhoto() {
-        let list = filteredPhotos.isEmpty ? photos : filteredPhotos
-        guard !list.isEmpty else { return }
-        guard let currentID = activePhotoID,
-              let idx = list.firstIndex(where: { $0.id == currentID }) else {
-            if let first = list.first {
-                selectPhoto(first)
-            }
-            return
-        }
-        let nextIdx = min(idx + 1, list.count - 1)
-        if nextIdx != idx {
-            selectPhoto(list[nextIdx])
+        if let next = MediaFilterEngine.neighborItem(
+            offset: 1,
+            in: filteredPhotos,
+            all: photos,
+            activeID: activePhotoID
+        ) {
+            selectPhoto(next)
         }
     }
 
     func selectPreviousPhoto() {
-        let list = filteredPhotos.isEmpty ? photos : filteredPhotos
-        guard !list.isEmpty else { return }
-        guard let currentID = activePhotoID,
-              let idx = list.firstIndex(where: { $0.id == currentID }) else {
-            if let first = list.first {
-                selectPhoto(first)
-            }
-            return
+        if let prev = MediaFilterEngine.neighborItem(
+            offset: -1,
+            in: filteredPhotos,
+            all: photos,
+            activeID: activePhotoID
+        ) {
+            selectPhoto(prev)
         }
-        let prevIdx = max(idx - 1, 0)
-        if prevIdx != idx {
-            selectPhoto(list[prevIdx])
+    }
+
+    var canSelectAllMedia: Bool {
+        switch mediaMode {
+        case .photo:
+            let targets = (activeModule == .develop && filteredPhotos.isEmpty) ? photos : filteredPhotos
+            return !targets.isEmpty
+        case .video:
+            let targets = activeModule == .develop
+                ? (videoWorkspace.filteredVideos.isEmpty ? videoWorkspace.videos : videoWorkspace.filteredVideos)
+                : videoWorkspace.displayedVideos
+            return !targets.isEmpty
+        }
+    }
+
+    func selectAllPhotos() {
+        let targets = (activeModule == .develop && filteredPhotos.isEmpty) ? photos : filteredPhotos
+        let previousActiveID = activePhotoID
+        MediaFilterEngine.selectAll(
+            in: targets,
+            selectedIDs: &selectedPhotoIDs,
+            activeID: &activePhotoID
+        )
+        if previousActiveID != activePhotoID {
+            onActivePhotoChanged()
+        }
+    }
+
+    func selectAllMedia() {
+        switch mediaMode {
+        case .photo:
+            selectAllPhotos()
+        case .video:
+            videoWorkspace.selectAllVideos(inDevelop: activeModule == .develop)
         }
     }
 
@@ -1182,7 +1386,7 @@ final class AppState: ObservableObject {
 
     func importLensProfileViaPanel() {
         guard let dir = workspaceDirectory, hasValidWorkspaceDirectory else {
-            showToast("Please select a RawLab Data folder first")
+            showToast("Please select a \(BrandIdentity.displayName) Data folder first")
             return
         }
 
@@ -1667,15 +1871,48 @@ final class AppState: ObservableObject {
     }
 
     private func presentDeleteConfirmation(for targets: [PhotoItem], title: String) {
+        pendingDeleteVideos = []
         pendingDeletePhotos = targets
+        pendingDeleteTitle = title
+        isDeleteConfirmationPresented = true
+    }
+
+    private func presentVideoDeleteConfirmation(for targets: [VideoItem], title: String) {
+        pendingDeletePhotos = []
+        pendingDeleteVideos = targets
         pendingDeleteTitle = title
         isDeleteConfirmationPresented = true
     }
 
     func cancelPendingDelete() {
         pendingDeletePhotos = []
+        pendingDeleteVideos = []
         pendingDeleteTitle = ""
         isDeleteConfirmationPresented = false
+    }
+
+    func confirmMovePendingToTrash() {
+        if !pendingDeleteVideos.isEmpty {
+            let targets = pendingDeleteVideos
+            cancelPendingDelete()
+            videoWorkspace.moveVideosToTrash(targets)
+        } else if !pendingDeletePhotos.isEmpty {
+            movePhotosToTrash(pendingDeletePhotos)
+        } else {
+            cancelPendingDelete()
+        }
+    }
+
+    func confirmRemovePendingFromLibrary() {
+        if !pendingDeleteVideos.isEmpty {
+            let targets = pendingDeleteVideos
+            cancelPendingDelete()
+            videoWorkspace.removeVideosFromLibrary(targets)
+        } else if !pendingDeletePhotos.isEmpty {
+            removePhotosFromLibrary(pendingDeletePhotos)
+        } else {
+            cancelPendingDelete()
+        }
     }
 
     func removePhotosFromLibrary(_ targets: [PhotoItem]) {
@@ -1755,24 +1992,14 @@ final class AppState: ObservableObject {
 
     private func finalizeRemoval(of targets: [PhotoItem]) {
         let targetIDs = Set(targets.map(\.id))
-        let currentList = filteredPhotos
-
-        var nextActiveID: UUID? = activePhotoID
         let activeWasRemoved = activePhotoID.map { targetIDs.contains($0) } ?? false
-
-        if activeWasRemoved {
-            if let oldID = activePhotoID,
-               let oldIdx = currentList.firstIndex(where: { $0.id == oldID }) {
-                let after = currentList[(oldIdx + 1)...].first(where: { !targetIDs.contains($0.id) })
-                let before = currentList[..<oldIdx].last(where: { !targetIDs.contains($0.id) })
-                nextActiveID = after?.id ?? before?.id
-            } else {
-                nextActiveID = currentList.first(where: { !targetIDs.contains($0.id) })?.id
-            }
-            if nextActiveID == nil && activeModule == .develop {
-                nextActiveID = photos.first(where: { !targetIDs.contains($0.id) })?.id
-            }
-        }
+        let nextActiveID = MediaFilterEngine.nextActiveAfterRemoving(
+            targetIDs: targetIDs,
+            filtered: filteredPhotos,
+            all: photos,
+            activeID: activePhotoID,
+            preferFallbackInAll: activeModule == .develop
+        )
 
         photos.removeAll { targetIDs.contains($0.id) }
         selectedPhotoIDs.subtract(targetIDs)
@@ -1816,16 +2043,24 @@ final class AppState: ObservableObject {
     // MARK: - Catalog & Sidecar Autosave
 
     private func makeCatalogSnapshot() -> CatalogDocument {
-        CatalogDocument(
+        let activeFilterFlag = (mediaMode == .video) ? videoWorkspace.flagFilter.rawValue : flagFilter.rawValue
+        let activeMinRating = (mediaMode == .video) ? videoWorkspace.minimumRating : minimumRating
+        let activeThumbSize = (mediaMode == .video) ? videoWorkspace.thumbnailSize : thumbnailSize
+
+        return CatalogDocument(
             version: 1,
             updatedAt: Date(),
             filterState: CatalogFilterState(
-                flagFilter: flagFilter.rawValue,
-                minimumRating: minimumRating,
-                thumbnailSize: thumbnailSize
+                flagFilter: activeFilterFlag,
+                minimumRating: activeMinRating,
+                thumbnailSize: activeThumbSize
             ),
             activePhotoID: activePhotoID,
-            photos: photos.map { $0.toCatalogRecord() }
+            photos: photos.map { $0.toCatalogRecord() },
+            videos: videoWorkspace.videos.map { $0.toCatalogRecord() },
+            activeVideoID: videoWorkspace.activeVideoID,
+            mediaMode: mediaMode,
+            timeline: videoWorkspace.timeline
         )
     }
 

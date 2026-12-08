@@ -27,7 +27,7 @@ struct EditHistoryEntry: Identifiable, Equatable {
 }
 
 @MainActor
-final class PhotoItem: ObservableObject, Identifiable {
+final class PhotoItem: ObservableObject, CatalogMediaItem {
     let id: UUID
     @Published var url: URL
     var bookmarkData: Data?

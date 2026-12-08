@@ -1,4 +1,5 @@
 import AppKit
+import EditEngine
 import SwiftUI
 
 struct TopBarView: View {
@@ -6,21 +7,51 @@ struct TopBarView: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            // Left: App Title & Counts
+            // Left: Moving Brand, Photo | Video Toggle, Counts & Toast
             HStack(spacing: 10) {
-                Image(systemName: "camera.aperture")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.orange)
-                Text("RawLab")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
-
-                if !appState.photos.isEmpty {
-                    Text("\(appState.photos.count) photo\(appState.photos.count == 1 ? "" : "s")")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(white: 0.6))
-                        .padding(.leading, 4)
+                HStack(spacing: 6) {
+                    Image(systemName: "camera.aperture")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.orange)
+                    Text(BrandIdentity.displayName)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
                 }
+                .fixedSize()
+
+                // Global Plan-A Mode Switch (Photo | Video)
+                HStack(spacing: 2) {
+                    ForEach(MediaMode.allCases) { mode in
+                        let isSelected = appState.mediaMode == mode
+                        Button {
+                            appState.setMediaMode(mode)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode == .photo ? "photo" : "film")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text(mode.displayName)
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                            }
+                            .foregroundColor(isSelected ? .white : Color(white: 0.65))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(isSelected ? Color(white: 0.32) : Color.clear)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Switch to \(mode.displayName) Mode")
+                    }
+                }
+                .padding(2)
+                .background(Color(white: 0.12))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color(white: 0.22), lineWidth: 1)
+                )
+                .fixedSize()
+
+                mediaCountBadge
 
                 if let status = appState.statusMessage {
                     Text(status)
@@ -30,10 +61,11 @@ struct TopBarView: View {
                         .padding(.vertical, 3)
                         .background(Color(white: 0.25))
                         .cornerRadius(4)
+                        .lineLimit(1)
                         .transition(.opacity)
                 }
             }
-            .frame(minWidth: 220, alignment: .leading)
+            .frame(minWidth: 260, alignment: .leading)
 
             Spacer()
 
@@ -93,39 +125,44 @@ struct TopBarView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("RawLab Data Folder: \(workspaceDir.path)")
+                    .help("\(BrandIdentity.displayName) Data Folder: \(workspaceDir.path)")
                 }
 
-                Button {
-                    appState.importViaPanel()
-                } label: {
-                    Label("Import…", systemImage: "square.and.arrow.down")
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color(white: 0.24))
-                        .foregroundColor(.white)
-                        .cornerRadius(5)
+                if appState.mediaMode == .photo || appState.activeModule == .library {
+                    Button {
+                        appState.importViaPanel()
+                    } label: {
+                        Label("Import…", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(white: 0.24))
+                            .foregroundColor(.white)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Import Media or Folder (Cmd+O)")
                 }
-                .buttonStyle(.plain)
-                .help("Import Folder or Photos (Cmd+O)")
 
-                Button {
-                    appState.isExportSheetPresented = true
-                } label: {
-                    Label("Export…", systemImage: "square.and.arrow.up")
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(appState.exportTargets.isEmpty ? Color(white: 0.20) : Color.accentColor)
-                        .foregroundColor(appState.exportTargets.isEmpty ? Color(white: 0.5) : .white)
-                        .cornerRadius(5)
+                if appState.mediaMode == .photo {
+                    let exportDisabled = appState.exportTargets.isEmpty
+                    Button {
+                        appState.isExportSheetPresented = true
+                    } label: {
+                        Label("Export…", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(exportDisabled ? Color(white: 0.20) : Color.accentColor)
+                            .foregroundColor(exportDisabled ? Color(white: 0.5) : .white)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(exportDisabled)
+                    .help("Export Selected Photos (Cmd+Shift+E)")
                 }
-                .buttonStyle(.plain)
-                .disabled(appState.exportTargets.isEmpty)
-                .help("Export Selected Photos (Cmd+Shift+E)")
             }
-            .frame(minWidth: 220, alignment: .trailing)
+            .frame(minWidth: 260, alignment: .trailing)
         }
         .padding(.horizontal, 14)
         .frame(height: 44)
@@ -136,5 +173,28 @@ struct TopBarView: View {
                 .foregroundColor(Color(white: 0.08)),
             alignment: .bottom
         )
+    }
+
+    @ViewBuilder
+    private var mediaCountBadge: some View {
+        switch appState.mediaMode {
+        case .photo:
+            if !appState.photos.isEmpty {
+                Text("\(appState.photos.count) photo\(appState.photos.count == 1 ? "" : "s")")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(white: 0.6))
+                    .padding(.leading, 2)
+                    .fixedSize()
+            }
+        case .video:
+            let count = appState.videoWorkspace.videos.count
+            if count > 0 {
+                Text("\(count) clip\(count == 1 ? "" : "s")")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(white: 0.6))
+                    .padding(.leading, 2)
+                    .fixedSize()
+            }
+        }
     }
 }

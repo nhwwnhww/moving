@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "Building RawLab (release)..."
+echo "Building Moving (release)..."
 swift build --disable-sandbox -c release --scratch-path .build-release
 
 BIN_PATH="$(swift build --disable-sandbox -c release --scratch-path .build-release --show-bin-path)/RawLab"
@@ -14,7 +14,7 @@ if [[ ! -x "${BIN_PATH}" ]]; then
     exit 1
 fi
 
-APP_DIR="${REPO_ROOT}/dist/RawLab.app"
+APP_DIR="${REPO_ROOT}/dist/Moving.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"

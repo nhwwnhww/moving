@@ -1,3 +1,4 @@
+import EditEngine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -13,17 +14,40 @@ struct ContentView: View {
                 }
 
                 Group {
-                    switch appState.activeModule {
-                    case .library:
-                        LibraryView(appState: appState)
-                    case .develop:
-                        DevelopView(appState: appState)
+                    switch appState.mediaMode {
+                    case .photo:
+                        switch appState.activeModule {
+                        case .library:
+                            LibraryView(appState: appState)
+                        case .develop:
+                            DevelopView(appState: appState)
+                        }
+                    case .video:
+                        switch appState.activeModule {
+                        case .library:
+                            VideoLibraryView(workspace: appState.videoWorkspace)
+                        case .develop:
+                            VideoDevelopView(
+                                workspace: appState.videoWorkspace,
+                                areSidebarsHidden: appState.areSidebarsHidden,
+                                isFullscreenPreview: appState.isFullscreenPreview
+                            )
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if !appState.photos.isEmpty && !appState.isFullscreenPreview {
-                    FilmstripView(appState: appState)
+                if !appState.isFullscreenPreview {
+                    switch appState.mediaMode {
+                    case .photo:
+                        if !appState.photos.isEmpty {
+                            FilmstripView(appState: appState)
+                        }
+                    case .video:
+                        if appState.activeModule == .library && !appState.videoWorkspace.videos.isEmpty {
+                            VideoClipsStripView(workspace: appState.videoWorkspace)
+                        }
+                    }
                 }
             }
             .background(appState.isFullscreenPreview ? Color.black : Color(white: 0.12))
@@ -53,18 +77,30 @@ struct ContentView: View {
             isPresented: $appState.isDeleteConfirmationPresented
         ) {
             Button("Move to Trash", role: .destructive) {
-                appState.movePhotosToTrash(appState.pendingDeletePhotos)
+                appState.confirmMovePendingToTrash()
             }
             Button("Remove from Library") {
-                appState.removePhotosFromLibrary(appState.pendingDeletePhotos)
+                appState.confirmRemovePendingFromLibrary()
             }
             Button("Cancel", role: .cancel) {
                 appState.cancelPendingDelete()
             }
         } message: {
-            let count = appState.pendingDeletePhotos.count
-            Text("Remove \(count == 1 ? "this photo" : "these \(count) photos") from the RawLab library only, or move the original file\(count == 1 ? "" : "s") on disk to the Trash?")
+            Text(deleteConfirmationMessage)
         }
+    }
+
+    private var deleteConfirmationMessage: String {
+        if !appState.pendingDeleteVideos.isEmpty {
+            let count = appState.pendingDeleteVideos.count
+            let target = count == 1 ? "this clip" : "these \(count) clips"
+            let files = count == 1 ? "file" : "files"
+            return "Remove \(target) from the \(BrandIdentity.displayName) library only, or move the original \(files) on disk to the Trash?"
+        }
+        let count = appState.pendingDeletePhotos.count
+        let target = count == 1 ? "this photo" : "these \(count) photos"
+        let files = count == 1 ? "file" : "files"
+        return "Remove \(target) from the \(BrandIdentity.displayName) library only, or move the original \(files) on disk to the Trash?"
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {

@@ -1,6 +1,7 @@
 import AppKit
 import EditEngine
 import SwiftUI
+import VideoEngine
 
 struct KeyboardShortcutMonitor: NSViewRepresentable {
     @ObservedObject var appState: AppState
@@ -83,7 +84,8 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
         }
 
         private func handleKeyUp(_ event: NSEvent) -> Bool {
-            guard isHoldingBeforeAfter,
+            guard appState.mediaMode == .photo,
+                  isHoldingBeforeAfter,
                   let chars = event.charactersIgnoringModifiers,
                   chars == "\\" else {
                 return false
@@ -108,10 +110,219 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
 
             if (event.keyCode == 51 || event.keyCode == 117),
                (mods.isEmpty || mods == [.command]) {
-                appState.requestDeleteSelectedPhotos()
+                switch appState.mediaMode {
+                case .photo:
+                    appState.requestDeleteSelectedPhotos()
+                case .video:
+                    if appState.activeModule == .develop {
+                        if !event.isARepeat {
+                            appState.videoWorkspace.removeSelectedTimelineClips()
+                        }
+                    } else {
+                        appState.videoWorkspace.requestDeleteSelectedVideos()
+                    }
+                }
                 return true
             }
 
+            if mods == [.command],
+               !hasShift,
+               event.charactersIgnoringModifiers?.lowercased() == "a" {
+                if !event.isARepeat {
+                    appState.selectAllMedia()
+                }
+                return true
+            }
+
+            switch appState.mediaMode {
+            case .photo:
+                return handlePhotoKeyDown(event, mods: mods, hasShift: hasShift)
+            case .video:
+                return handleVideoKeyDown(event, mods: mods, hasShift: hasShift)
+            }
+        }
+
+        private func handleVideoKeyDown(_ event: NSEvent, mods: NSEvent.ModifierFlags, hasShift: Bool) -> Bool {
+            let workspace = appState.videoWorkspace
+
+            if (mods == [.command] || mods == [.control]),
+               let chars = event.charactersIgnoringModifiers?.lowercased(),
+               chars == "z",
+               appState.activeModule == .develop {
+                if !event.isARepeat {
+                    if hasShift {
+                        workspace.redoTimeline()
+                    } else {
+                        workspace.undoTimeline()
+                    }
+                }
+                return true
+            }
+
+            if mods == [.command] {
+                switch event.keyCode {
+                case 123: // Cmd+Left: previous clip
+                    workspace.selectPreviousVideo()
+                    return true
+                case 124: // Cmd+Right: next clip
+                    workspace.selectNextVideo()
+                    return true
+                default:
+                    return false
+                }
+            }
+
+            if mods == [.option] {
+                if appState.activeModule == .develop,
+                   event.charactersIgnoringModifiers?.lowercased() == "x" {
+                    if !event.isARepeat {
+                        workspace.handleTransport(.clearInOut)
+                    }
+                    return true
+                }
+                return false
+            }
+
+            guard mods.isEmpty else { return false }
+
+            switch event.keyCode {
+            case 48: // Tab: toggle sidebars in Develop
+                if appState.activeModule == .develop {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        appState.areSidebarsHidden.toggle()
+                    }
+                    return true
+                }
+                return false
+            case 36, 76: // Return / Enter: confirm Crop editing when active
+                if appState.activeModule == .develop && workspace.isEditingCrop {
+                    if !event.isARepeat {
+                        workspace.setCropEditing(false)
+                    }
+                    return true
+                }
+                return false
+            case 53: // Escape: exit Crop editing or fullscreen preview
+                if appState.activeModule == .develop && workspace.isEditingCrop {
+                    workspace.setCropEditing(false)
+                    return true
+                }
+                if appState.isFullscreenPreview {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        appState.isFullscreenPreview = false
+                    }
+                    return true
+                }
+                return false
+            case 49: // Space (ignore key repeat)
+                if !event.isARepeat {
+                    switch appState.activeModule {
+                    case .library:
+                        if let active = workspace.activeVideo {
+                            workspace.openInDevelop(active)
+                        }
+                    case .develop:
+                        workspace.handleTransport(.togglePlayPause)
+                    }
+                }
+                return true
+            case 123: // Left arrow (key repeat allowed for frame-step)
+                switch appState.activeModule {
+                case .library:
+                    workspace.selectPreviousVideo()
+                case .develop:
+                    workspace.handleTransport(.stepFrame(-1))
+                }
+                return true
+            case 124: // Right arrow (key repeat allowed for frame-step)
+                switch appState.activeModule {
+                case .library:
+                    workspace.selectNextVideo()
+                case .develop:
+                    workspace.handleTransport(.stepFrame(1))
+                }
+                return true
+            default:
+                break
+            }
+
+            guard let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else {
+                return false
+            }
+
+            switch chars {
+            case "g":
+                appState.setModule(.library)
+                return true
+            case "d":
+                appState.setModule(.develop)
+                return true
+            case "f":
+                if appState.activeModule == .develop {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        appState.isFullscreenPreview.toggle()
+                    }
+                    return true
+                }
+                return false
+            case "c":
+                if appState.activeModule == .develop && workspace.developTab == .edit && !hasShift {
+                    if !event.isARepeat {
+                        workspace.toggleCropEditing()
+                    }
+                    return true
+                }
+                return false
+            case "j":
+                guard appState.activeModule == .develop else { return false }
+                if !event.isARepeat {
+                    workspace.handleTransport(.shuttleReverse)
+                }
+                return true
+            case "k":
+                guard appState.activeModule == .develop else { return false }
+                if !event.isARepeat {
+                    workspace.handleTransport(.pause)
+                }
+                return true
+            case "l":
+                guard appState.activeModule == .develop else { return false }
+                if !event.isARepeat {
+                    workspace.handleTransport(.shuttleForward)
+                }
+                return true
+            case "i":
+                guard appState.activeModule == .develop && !hasShift else { return false }
+                if !event.isARepeat {
+                    workspace.handleTransport(.markIn)
+                }
+                return true
+            case "o":
+                guard appState.activeModule == .develop && !hasShift else { return false }
+                if !event.isARepeat {
+                    workspace.handleTransport(.markOut)
+                }
+                return true
+            case "0", "1", "2", "3", "4", "5":
+                if let rating = Int(chars) {
+                    workspace.setRating(rating)
+                }
+                return true
+            case "p":
+                workspace.setFlag(.pick)
+                return true
+            case "x":
+                workspace.setFlag(.reject)
+                return true
+            case "u":
+                workspace.setFlag(.none)
+                return true
+            default:
+                return false
+            }
+        }
+
+        private func handlePhotoKeyDown(_ event: NSEvent, mods: NSEvent.ModifierFlags, hasShift: Bool) -> Bool {
             // Cmd/Ctrl + Z (Undo) and Cmd/Ctrl + Shift + Z (Redo)
             if (mods == [.command] || mods == [.control]),
                let chars = event.charactersIgnoringModifiers?.lowercased(),
@@ -215,23 +426,10 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
                     return true
                 }
                 return false
-            case "0":
-                appState.setRating(0, allowAutoAdvance: true)
-                return true
-            case "1":
-                appState.setRating(1, allowAutoAdvance: true)
-                return true
-            case "2":
-                appState.setRating(2, allowAutoAdvance: true)
-                return true
-            case "3":
-                appState.setRating(3, allowAutoAdvance: true)
-                return true
-            case "4":
-                appState.setRating(4, allowAutoAdvance: true)
-                return true
-            case "5":
-                appState.setRating(5, allowAutoAdvance: true)
+            case "0", "1", "2", "3", "4", "5":
+                if let rating = Int(chars) {
+                    appState.setRating(rating, allowAutoAdvance: true)
+                }
                 return true
             case "p":
                 appState.setFlag(.pick, allowAutoAdvance: true)
